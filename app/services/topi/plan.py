@@ -30,29 +30,40 @@ QUY TẮC:
 
 
 def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
-              raised: frozenset[str] | set[str] = frozenset()) -> list[dict[str, Any]]:
+              raised: frozenset[str] | set[str] = frozenset(),
+              observations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Lỗ hổng = kỹ năng có bằng chứng sai: lỗi trong buổi này, đã sai ở buổi trước,
     hoặc đang ở mức to_do. Kỹ năng "improving" chưa từng sai không phải lỗ hổng: nó
     chỉ chưa đủ buổi để lên standard (luật buổi đầu). `raised`: nút vừa lên standard
     hoặc mastered ở chính buổi này, không đưa vào kế hoạch.
 
     Buổi 28/10 (học sinh lớp 10): 15 kỹ năng ôn lớp 3–8, 0 lần sai, từng làm danh
-    sách "Cần luyện tập" tăng từ 5 lên 22."""
+    sách "Cần luyện tập" tăng từ 5 lên 22.
+
+    `observations` (levels.apply của buổi này): bài làm sai, hoặc chỉ làm được nhờ gợi ý,
+    cũng là bằng chứng lỗ hổng (analysis-method bước 5). Luna gắn gần hết sự kiện của học
+    sinh là "response", rất ít "error", nên chỉ đếm "error" thì buổi đầu gần như không có
+    lỗ hổng: 7 buổi ngày 2026-12-02, Topi 4 trên 44 nút Opus tìm ra; tính cả sai và gợi ý
+    thì 20 (toptutor-main, run 2026-12-02)."""
     nodes = skill_map.by_id()
     errors: dict[str, list[dict]] = {}
     for ev in evidence.get("pupil_events") or []:
         if ev.get("type") == "error" and ev.get("skill_node") in nodes:
             errors.setdefault(ev["skill_node"], []).append(ev)
     state = {s["node"]: s for s in states}
+    struggled: dict[str, list[dict]] = {}
+    for o in observations or []:
+        if o.get("outcome") in ("wrong", "hint") and o.get("node") in nodes:
+            struggled.setdefault(o["node"], []).append(o)
 
     def past_wrong(node: str) -> int:
         return len({o.get("lesson_date") for o in (state.get(node, {}).get("observations") or [])
                     if o.get("outcome") == "wrong"})
 
     def seen(node: str) -> int:
-        return past_wrong(node) + (1 if node in errors else 0)
+        return past_wrong(node) + (1 if node in errors or node in struggled else 0)
 
-    candidates = set(errors) | {
+    candidates = set(errors) | set(struggled) | {
         n for n, s in state.items() if n in nodes and (
             s.get("level") == "to_do" or (s.get("level") == "improving" and past_wrong(n) > 0))}
     candidates -= set(raised)
@@ -60,10 +71,11 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
     gap_nodes = {n for n in candidates if state.get(n, {}).get("level", "to_do") in ("to_do", "improving")}
     rows = []
     for n in candidates:
-        if n not in gap_nodes and n not in errors:
+        wrong_now = n in errors or any(o.get("outcome") == "wrong" for o in struggled.get(n, []))
+        if n not in gap_nodes and not wrong_now:
             continue
         basics_ok = not any(p in gap_nodes for p in nodes[n].get("needs", []))
-        last = (errors.get(n) or [{}])[-1]
+        last = (errors.get(n) or struggled.get(n) or [{}])[-1]
         wrong, right = (last.get("wrong") or ""), (last.get("right") or "")
         if mathcheck.identity_holds(right) is not True or mathcheck.identity_holds(wrong) is not False:
             wrong, right = "", ""  # không chứng minh được bằng SymPy -> không hiện
@@ -90,8 +102,9 @@ def _verified(asks: Any) -> list[dict[str, Any]]:
 
 async def build(client, *, model: str, evidence: dict[str, Any], states: list[dict[str, Any]],
                 grade: Optional[int], last_homework: Optional[str],
-                raised: frozenset[str] | set[str] = frozenset()) -> dict[str, Any]:
-    gaps = rank_gaps(evidence, states, raised)
+                raised: frozenset[str] | set[str] = frozenset(),
+                observations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    gaps = rank_gaps(evidence, states, raised, observations)
     focus = next((g for g in gaps if g["role"] == "focus"), None)
     topics = [ex.get("quote", "") for ex in (evidence.get("exercises") or [])][:8]
     steps: list[dict[str, Any]] = []

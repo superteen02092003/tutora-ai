@@ -139,7 +139,7 @@ def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> 
             if q and not any(quote_in_segment(q, segments[s].get("text", "")) for s in range(a, b + 1)):
                 # Không chứng minh được đề bài -> không tin nút kỹ năng gắn với bài này.
                 dropped.append({"label": f"exercises[{i}].skill_node", "reason": "quote_not_in_segment"})
-                ex["quote"], ex["skill_node"] = "", ""
+                ex["quote"], ex["skill_node"], ex["also_nodes"] = "", "", []
             exercises.append(ex)
         else:
             dropped.append({"label": f"exercises[{i}]", "reason": "bad_seg"})

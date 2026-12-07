@@ -41,7 +41,8 @@ async def run(client, req: TopiRunRequest, *, evidence_model: str, write_model: 
     if "plan" in req.outputs:
         tasks["plan"] = plan_mod.build(client, model=write_model, evidence=ev, states=states, grade=req.grade,
                                        last_homework=req.last_homework.quote if req.last_homework else None,
-                                       raised=raised)
+                                       raised=raised,
+                                       observations=(skills or {}).get("observations") or [])
     if "tips" in req.outputs:
         tasks["tips"] = tips_mod.write(client, model=write_model, evidence=ev, segments=segments, grade=req.grade)
     results = await asyncio.gather(*tasks.values(), return_exceptions=True)
