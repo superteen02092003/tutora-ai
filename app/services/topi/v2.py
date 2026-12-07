@@ -15,7 +15,8 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r2"
+VERSION = "topi-v2.0-r4"
+STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
 TUTOR_MOVES = {"hint", "correction", "gives_answer", "explains", "confirms", "asks", "sets_task"}
@@ -85,7 +86,7 @@ async def s1(llm: LLM, model: str, segments: list[dict], grade: Optional[int]) -
 S2_SYSTEM = """You follow ONE problem of a recorded 1:1 maths lesson in Vietnamese as a chain of moves (machine transcript: words may be misheard; [KHÔNG RÕ] = unclear). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
 
 Output ONE JSON object, no markdown:
-{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\""}],
+{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\"", "status": "for a wrong or partial pupil move ONLY, one of: slip | reactivation | learning_new | candidate_misconception", "one_token": true|false}],
  "unclear": [segment indices where the pupil's words are too unclear to judge]}
 
 Cite moves by segment index only (no quotes): the words and the speaker are read from that segment. Pupil moves (attempt, answer, question, silent) must be on HS segments, tutor moves on GS segments.
@@ -95,7 +96,13 @@ Rules:
 2. "correct" is for pupil moves only: judge the maths yourself; a pupil repeating the tutor's words is not an attempt.
 3. A wrong step the pupil copies from the tutor is not the pupil's error.
 4. Never judge a pupil move only from a [KHÔNG RÕ] line: put its index in "unclear" and set correct null.
-5. skill_node: the skill the move actually uses (a wrong product is a multiplication skill even inside a geometry task)."""
+5. skill_node: the skill the move actually uses (a wrong product is a multiplication skill even inside a geometry task).
+6. status, decided BEFORE anything else about a wrong or partial pupil move (the closed list, from research on slips, forgetting and misconceptions):
+   - slip: the pupil knows it (fixes it at once alone, or does the same thing right elsewhere in this lesson); a slip of the tongue or a misread number.
+   - reactivation: the pupil had forgotten something learnt before, the tutor reminds ONCE, and the pupil then applies it right.
+   - learning_new: the skill is being taught as new in this lesson and the pupil is still learning it.
+   - candidate_misconception: a wrong idea or procedure that is not one of the above.
+7. one_token: true if the error rests on a single word or number that could be misheard or misspoken."""
 
 
 async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
@@ -126,6 +133,8 @@ async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], p
                 dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "speaker_move_or_seg"})
                 continue
             m = dict(m, actor=actor, quote=str(segments[s].get("text", ""))[:300])
+            if actor == "pupil" and m.get("correct") in (False, "partial") and m.get("status") not in STATUSES:
+                m["status"] = "candidate_misconception"
             if m.get("skill_node") not in known:
                 m["skill_node"] = ""
             if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (out.get("unclear") or []):
@@ -147,9 +156,9 @@ Redo every number and rule the tutor states or accepts, step by step, yourself. 
 - signs, fractions, units.
 
 Output ONE JSON object, no markdown:
-{"tutor_errors": [{"seg": segment index where the error is said or accepted, "what": "the tutor's error, plain Vietnamese", "right": "the correct value or rule", "claimed": "the tutor's wrong equality in SymPy syntax if it is arithmetic (e.g. 60/15 = 5), else \"\"", "correct": "the right equality in SymPy syntax, else \"\"", "sure": true|false}]}
+{"tutor_errors": [{"seg": segment index where the error is said or accepted, "what": "the tutor's error, plain Vietnamese", "right": "the correct value or rule", "claimed": "the tutor's wrong equality in SymPy syntax if it is arithmetic (e.g. 60/15 = 5), else \"\"", "correct": "the right equality in SymPy syntax, else \"\"", "sure": true|false, "self_corrected": true|false}]}
 
-Rules: report only errors you have recomputed; a slip the tutor fixes within a few lines still counts (say so in "what"); if a number may just be misheard, set sure false. [] if the tutor's maths is right."""
+Rules: report only errors you have recomputed; self_corrected true if the tutor fixes it within a few lines; if a number may just be misheard, set sure false. [] if the tutor's maths is right."""
 
 
 async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
@@ -176,7 +185,9 @@ async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], 
             if claimed and (mathcheck.identity_holds(claimed) is not False or (correct and mathcheck.identity_holds(correct) is not True)):
                 dropped.append({"step": "S2b", "label": f"{p['id']}.tutor_errors[{k}]", "reason": "sympy_disagrees"})
                 continue
-            kept.append(dict(e, quote=str(segments[s].get("text", ""))[:300], verified=bool(claimed)))
+            # r4: shown to the tutor only when sure and not fixed by the tutor within a few turns.
+            kept.append(dict(e, quote=str(segments[s].get("text", ""))[:300], verified=bool(claimed),
+                             show=bool(e.get("sure")) and not bool(e.get("self_corrected"))))
         chains.setdefault(p["id"], {"chain": [], "tutor_errors": []})["tutor_errors"] = kept
     await asyncio.gather(*(one(p) for p in problems))
     return dropped
@@ -186,14 +197,15 @@ async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], 
 S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
 
 Output ONE JSON object, no markdown:
-{"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\"", "why": "one line: why this is a real gap, or why it is still being learnt or uncertain"}],
+{"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "procedure": "the wrong procedure or idea that produces these errors, in one line", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\"", "why": "one line: why this is a real gap, or why it is still being learnt or uncertain"}],
  "habits": [{"what": "a learning habit, not maths (focus, presentation, asking why)", "refs": [...]}],
  "slips": [{"what", "ref"}]}
 
 Rules:
 1. A misunderstanding is the SAME wrong idea coming back; cite every pupil move that shows it (wrong or partial attempts, or silence when asked). Group across problems.
 1b. List EVERY distinct misunderstanding you can defend, each skill separately (for example: choosing the theorem, pairing segments, solving the proportion, the angle-bisector ratio, which side a midline halves), including those the pupil gets right later (progress_later true): they are kept to watch, not dropped.
-2. A one-off error the pupil fixes alone once pointed at is a slip, not a misunderstanding.
+2. Only moves with status candidate_misconception can make a misunderstanding. Moves marked slip, reactivation or learning_new go to "slips" or are left out; a reactivation is never a gap.
+2b. Name the wrong procedure ("procedure"); a misunderstanding needs a procedure that explains every move you cite.
 3. A problem in phase "teach" whose skill is learnt "today" is the pupil meeting it now: only errors in later problems count.
 4. progress_later: the pupil later does the same thing right on their own (give its ref).
 5. Do not use a tutor's own error as the pupil's; tutor errors are listed apart.
@@ -230,12 +242,18 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
             p = pinfo.get(pid, {})
             if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
                 continue
+            if m.get("status") in ("slip", "reactivation", "learning_new"):  # r4: never a gap
+                continue
             refs.append(r)
+        # r4: a move resting on one word or number counts only with another, not one-token, move beside it.
+        if refs and all(moves[r][1].get("one_token") for r in refs):
+            refs = []
         if not refs or mu.get("skill_node") not in known:
             dropped.append({"step": "S3", "label": f"misunderstanding[{j}]", "reason": "no_valid_pupil_ref_or_node"})
             continue
         prog = mu.get("progress_ref") if mu.get("progress_ref") in moves else ""
-        kept.append({"what": mu.get("what", ""), "why": mu.get("why", ""), "skill_node": mu["skill_node"], "refs": refs,
+        kept.append({"what": mu.get("what", ""), "why": mu.get("why", ""), "procedure": mu.get("procedure", ""),
+                     "skill_node": mu["skill_node"], "refs": refs,
                      "problems": sorted({moves[r][0] for r in refs}), "progress_later": bool(mu.get("progress_later")) and bool(prog),
                      "progress_ref": prog})
     habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
@@ -251,7 +269,7 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
     rows = []
     for mu in synth["misunderstandings"]:
         n = len(mu["problems"])
-        conf = "high" if n >= 2 else ("medium" if not mu["progress_later"] else "low")
+        conf = "high" if n >= 2 else ("medium" if not mu["progress_later"] and len(mu["refs"]) >= 2 else "low")
         node = known[mu["skill_node"]]
         far = isinstance(grade, int) and isinstance(node.get("grade"), int) and node["grade"] <= grade - FAR_BELOW
         first = moves[mu["refs"][0]]
@@ -295,7 +313,7 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
         for m in c.get("chain") or []:
             if m["actor"] == "tutor":
                 cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", "")})
-    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or []]
+    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or [] if e.get("show", True)]
     shown = [g for g in gaps if g["role"] != "watch"]
     payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
                "focus": next(({"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "focus"), None),

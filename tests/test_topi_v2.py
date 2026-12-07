@@ -92,7 +92,7 @@ def test_s3_ignores_errors_while_a_skill_is_taught_today():
     ans = {"topi2_synth": {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"]}]}}
     synth, _ = asyncio.run(v2.s3(fake(ans), "m", probs, _chains()))
     assert synth["misunderstandings"][0]["problems"] == ["P1-X2"]
-    assert v2.rank(synth, _chains(), SEGS, 8)[0]["confidence"] == "medium"
+    assert v2.rank(synth, _chains(), SEGS, 8)[0]["confidence"] == "low"  # r4: one move in one problem is watch
 
 
 def test_s4_tip_must_sit_on_a_candidate_moment_and_text_has_no_ids():
@@ -105,3 +105,40 @@ def test_s4_tip_must_sit_on_a_candidate_moment_and_text_has_no_ids():
     assert "G1" not in out["zalo"]["notes"] and out["zalo"]["homework"].startswith("Bản ghi chưa ghi nhận")
     assert [c["answer"] for c in out["check"]] == ["12"]
     assert dropped == [{"step": "S4", "label": "tips.try_next", "reason": "seg_not_a_candidate_moment"}]
+
+
+# --- round 4: statuses, a second piece of evidence, tutor errors shown only when sure and not self-corrected
+
+def _chains_r4(status0="candidate_misconception", status1="candidate_misconception", one0=False, one1=False):
+    c = _chains()
+    c["P1-X1"]["chain"][0].update(status=status0, one_token=one0)
+    c["P1-X2"]["chain"][0].update(status=status1, one_token=one1)
+    return c
+
+
+def _synth(chains):
+    ans = {"topi2_synth": {"misunderstandings": [{"what": "ghép sai cạnh", "procedure": "lấy cạnh kề thay cạnh tương ứng",
+                                                  "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"]}]}}
+    return asyncio.run(v2.s3(fake(ans), "m", PROBS, chains))[0]
+
+
+def test_slip_and_reactivation_never_make_a_gap():
+    s = _synth(_chains_r4(status0="reactivation"))
+    assert s["misunderstandings"][0]["refs"] == ["P1-X2#0"]
+    assert _synth(_chains_r4(status0="slip", status1="learning_new"))["misunderstandings"] == []
+
+
+def test_one_token_errors_need_a_second_piece_of_evidence():
+    assert _synth(_chains_r4(one0=True, one1=True))["misunderstandings"] == []
+    assert _synth(_chains_r4(one0=True))["misunderstandings"][0]["procedure"] == "lấy cạnh kề thay cạnh tương ứng"
+
+
+def test_tutor_error_is_shown_only_when_sure_and_not_self_corrected():
+    probs = [{"id": "P1-X2", "start_seg": 3, "end_seg": 6, "topic": "hệ quả", "phase": "practise"}]
+    ans = {"topi2_tutor_maths": {"tutor_errors": [
+        {"seg": 5, "what": "60:15 = 5", "claimed": "60/15 = 5", "correct": "60/15 = 4", "sure": True, "self_corrected": False},
+        {"seg": 5, "what": "nói nhầm rồi sửa", "claimed": "", "sure": True, "self_corrected": True},
+        {"seg": 3, "what": "có thể nghe nhầm", "claimed": "", "sure": False, "self_corrected": False}]}}
+    chains = {}
+    asyncio.run(v2.s2b(fake(ans), "m", SEGS, 8, probs, chains))
+    assert [e["show"] for e in chains["P1-X2"]["tutor_errors"]] == [True, False, False]
