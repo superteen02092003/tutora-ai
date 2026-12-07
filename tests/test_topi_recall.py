@@ -82,3 +82,32 @@ def test_hint_on_a_standard_skill_is_not_a_gap_but_wrong_is():
     states = [{"node": "N9.04", "level": "standard"}, {"node": "N9.15", "level": "standard"}]
     obs = [{"node": "N9.04", "outcome": "hint"}, {"node": "N9.15", "outcome": "wrong"}]
     assert {g["node"] for g in plan.rank_gaps({}, states, observations=obs)} == {"N9.15"}
+
+
+def test_one_off_arithmetic_slip_is_never_the_focus():
+    ev = {"pupil_events": [{"type": "error", "seg": 5, "exercise_id": "X1", "skill_node": "N3.04",
+                            "error_type": "calculation", "wrong": "4*2 = 9", "right": "4*2 = 8", "quote": "bốn nhân hai bằng chín"}],
+          "exercises": []}
+    gaps = plan.rank_gaps(ev, [])
+    assert [(g["node"], g["confidence"], g["role"]) for g in gaps] == [("N3.04", "low", "watch")]
+
+
+def test_same_slip_in_two_problems_still_counts():
+    ev = {"pupil_events": [{"type": "error", "seg": 5, "exercise_id": "X1", "skill_node": "N3.04", "error_type": "calculation"},
+                           {"type": "error", "seg": 9, "exercise_id": "X2", "skill_node": "N3.04", "error_type": "calculation"}]}
+    assert plan.rank_gaps(ev, [])[0]["confidence"] == "high"
+
+
+def test_gap_from_a_hinted_exercise_quotes_the_pupil_not_the_task():
+    ev = {"exercises": [{"id": "X1", "start_seg": 2, "quote": "CÂU BA NÀY"}],
+          "pupil_events": [{"type": "response", "seg": 4, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai x"}],
+          "tutor_events": [{"type": "error_pointed", "seg": 5, "exercise_id": "X1", "quote": "xem lại dấu"}]}
+    obs = [{"node": "N9.04", "outcome": "wrong", "exercise_id": "X1", "seg": 2, "quote": "CÂU BA NÀY"}]
+    g = plan.rank_gaps(ev, [], observations=obs)[0]
+    assert (g["quote"], g["quote_by"], g["seg"]) == ("bằng hai x", "pupil", 4)
+
+
+def test_gap_without_any_moment_quotes_nothing_rather_than_the_task():
+    obs = [{"node": "N9.04", "outcome": "wrong", "exercise_id": "X1", "seg": 2, "quote": "CÂU BA NÀY"}]
+    g = plan.rank_gaps({"exercises": [], "pupil_events": []}, [], observations=obs)[0]
+    assert g["quote"] == "" and g["quote_by"] == ""
