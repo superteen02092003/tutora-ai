@@ -112,6 +112,27 @@ def check_homework(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> 
     return kept, dropped
 
 
+_MUL = ("*", "×", "/", ":", "÷")
+_ADD = ("+", "-", "−")
+
+
+def operation_mismatch(wrong: str, node_name: str) -> bool:
+    """k. Lỗi tính có phép toán rõ (vế sai) mà nút không phải phép đó: phép nhân/chia sai gắn vào nút chỉ có
+    cộng/trừ, hoặc ngược lại. Run 2026-12-08 (Khanh và Opus): "40 × 30 = 1280" gắn vào N3.03 (cộng, trừ)."""
+    lhs = (wrong or "").split("=")[0]
+    if not lhs.strip():
+        return False
+    name = (node_name or "").lower()
+    has_mul, has_add = any(w in name for w in ("nhân", "chia")), any(w in name for w in ("cộng", "trừ"))
+    ops_mul = any(o in lhs for o in _MUL)
+    ops_add = any(o in lhs.lstrip("-−") for o in _ADD)
+    if ops_mul and not ops_add:
+        return has_add and not has_mul
+    if ops_add and not ops_mul:
+        return has_mul and not has_add
+    return False
+
+
 def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> dict[str, Any]:
     """Áp kiểm tra lên toàn bộ evidence; trả evidence đã lọc kèm khối `check`."""
     out = dict(evidence)
@@ -123,6 +144,12 @@ def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> 
         dropped += drop
         kept_total += len(kept)
         unknown_total += unk
+    from .skill_map import by_id  # local import: the checker stays usable without the map in tests
+    names = by_id()
+    for i, ev in enumerate(out.get("pupil_events") or []):
+        if ev.get("type") == "error" and ev.get("skill_node") in names and operation_mismatch(ev.get("wrong", ""), names[ev["skill_node"]]["name_vi"]):
+            dropped.append({"label": f"pupil_events[{i}].skill_node", "reason": "operation_mismatch"})
+            ev["skill_node"] = ""
     tasks, drop = check_homework(evidence, segments)
     out["homework_tasks"] = tasks
     dropped += drop

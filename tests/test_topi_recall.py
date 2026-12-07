@@ -107,8 +107,8 @@ def test_wrong_or_hinted_exercise_is_a_gap_only_with_an_error_moment():
 
 def test_hint_on_a_standard_skill_is_not_a_gap_but_wrong_is():
     states = [{"node": "N9.04", "level": "standard"}, {"node": "N9.15", "level": "standard"}]
-    ev = {"tutor_events": [{"type": "error_pointed", "seg": 2, "exercise_id": "X1", "quote": "sai rồi"},
-                           {"type": "error_pointed", "seg": 6, "exercise_id": "X2", "quote": "xem lại"}]}
+    ev = {"pupil_events": [{"type": "response", "seg": 2, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai"},
+                           {"type": "response", "seg": 6, "exercise_id": "X2", "quality": "none", "quote": "em không biết"}]}
     obs = [{"node": "N9.04", "outcome": "hint", "exercise_id": "X1"}, {"node": "N9.15", "outcome": "wrong", "exercise_id": "X2"}]
     assert {g["node"] for g in plan.rank_gaps(ev, states, observations=obs)} == {"N9.15"}
 
@@ -238,3 +238,40 @@ def test_checker_keeps_taught_today_only_with_the_tutors_words():
     segs = [{"start": 0, "speaker": "tutor", "text": "hôm nay học định lí ta lét"}, {"start": 5, "speaker": "student", "text": "dạ"}]
     ev = {"taught_today": [{"node": "H8.03", "seg": 0, "quote": "định lí ta lét"}, {"node": "H8.04", "seg": 1, "quote": "đồng dạng"}]}
     assert [t["node"] for t in checker.check_evidence(ev, segs)["taught_today"]] == ["H8.03"]
+
+
+# --- k. right skill for the operation; tutor-only "wrong" is not a maths gap; watch gaps not shown
+
+def test_operation_mismatch_moves_a_wrong_product_off_an_addition_node():
+    assert checker.operation_mismatch("40*30 = 1280", "Cộng, trừ các số có đến 5 chữ số (nhớ không quá hai lượt)")
+    assert not checker.operation_mismatch("40*30 = 1280", "Nhân với, chia cho số có một chữ số; chia hết, chia có dư")
+    assert checker.operation_mismatch("314 - 113 = 210", "Bảng nhân, bảng chia 2–9")
+    assert not checker.operation_mismatch("-x + 2 = 5", "Cộng, trừ số nguyên (trừ số âm)")
+    assert not checker.operation_mismatch("", "Cộng, trừ số thập phân")
+    assert not checker.operation_mismatch("(a+b)*h/2", "Diện tích hình tam giác, hình thang")
+
+
+def test_checker_clears_the_node_of_an_error_filed_under_the_wrong_operation():
+    segs = [{"start": 0, "speaker": "student", "text": "một nghìn hai trăm tám mươi"}]
+    ev = {"pupil_events": [{"type": "error", "seg": 0, "quote": "một nghìn hai trăm tám mươi", "skill_node": "N3.03",
+                            "error_type": "calculation", "wrong": "40*30 = 1280", "right": "40*30 = 1200"}]}
+    out = checker.check_evidence(ev, segs)
+    assert out["pupil_events"][0]["skill_node"] == ""
+    assert {"label": "pupil_events[0].skill_node", "reason": "operation_mismatch"} in out["check"]["dropped"]
+
+
+def test_tutor_saying_wrong_without_what_is_not_a_gap():
+    ev = {"exercises": [{"id": "X1"}],
+          "tutor_events": [{"type": "error_pointed", "seg": 5, "exercise_id": "X1", "quote": "sai rồi"}]}
+    obs = [{"node": "N8.08", "outcome": "wrong", "exercise_id": "X1", "seg": 4}]
+    assert plan.rank_gaps(ev, [], observations=obs) == []
+
+
+def test_watch_gaps_are_kept_apart_from_what_the_tutor_sees(monkeypatch):
+    async def fake(client, **_):
+        return {"check": [], "memory": [], "warmup": []}
+    monkeypatch.setattr("app.services.topi.plan.generate_json", fake)
+    ev = {"pupil_events": [{"type": "error", "seg": 5, "exercise_id": "X1", "skill_node": "N3.04", "error_type": "calculation",
+                            "wrong": "4*2 = 9", "right": "4*2 = 8", "quote": "bốn nhân hai bằng chín"}]}
+    out = asyncio.run(plan.build(None, model="m", evidence=ev, states=[], grade=9, last_homework=None))
+    assert out["gaps"] == [] and [g["node"] for g in out["watch"]] == ["N3.04"]

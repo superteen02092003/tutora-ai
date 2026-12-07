@@ -70,8 +70,10 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
     # hoặc mô tả lỗi đã kiểm. Run 2026-12-07 (Khanh phán): kỹ năng phụ 0 thật / 6; suy từ cả bài 3 thật / 7.
     struggled: dict[str, list[dict]] = {}
     for o in observations or []:
+        # k. Chỉ lời gia sư ("sai rồi") mà không có lời bé hay mô tả lỗi đã kiểm thì không biết bé sai gì:
+        # không phải lỗ hổng toán (Khanh, 2026-12-08, H9M N8.08: "không đề cập sai cái gì thì sao gọi là lỗ hổng").
         if (o.get("outcome") in ("wrong", "hint") and o.get("node") in nodes and o.get("source") != "also"
-                and moment(evidence, [o]).get("quote_by")):
+                and moment(evidence, [o]).get("quote_by") in ("pupil", "lesson")):
             if o["node"] in taught and (o.get("outcome") == "hint"
                                         or not after_teaching(o["node"], moment(evidence, [o]).get("seg"))):
                 continue
@@ -245,4 +247,7 @@ async def build(client, *, model: str, evidence: dict[str, Any], states: list[di
                             "verified": None, "homework_quote": hw}] if hw else []})
     steps.append({"name": "memory", "minutes": STEP_MINUTES["memory"], "asks": memory[:2]})
     steps.append({"name": "warmup", "minutes": STEP_MINUTES["warmup"], "asks": warmup[:1]})
-    return {"gaps": gaps, "steps": steps, "warnings": warnings}
+    # k. Lỗ hổng "theo dõi" (một lần, độ tin cậy thấp) không hiện cho gia sư: giữ riêng để theo dõi qua các buổi.
+    # Run 2026-12-08: mọi lỗ hổng sai Khanh phán đều là "tiếp theo" hoặc "theo dõi", 0/3 lỗ hổng "theo dõi" thật.
+    return {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
+            "steps": steps, "warnings": warnings}
