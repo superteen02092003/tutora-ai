@@ -35,18 +35,31 @@ def test_s1_drops_bad_spans_and_unproven_learnt():
     assert {d["reason"] for d in dropped} == {"bad_seg", "quote_not_in_segment"}
 
 
-def test_s2_keeps_checked_moves_only_and_marks_unclear_and_tutor_errors():
+def test_s2_takes_words_and_speaker_from_the_segment_and_marks_unclear():
     probs = [{"id": "P1-X2", "start_seg": 3, "end_seg": 6, "topic": "hệ quả", "phase": "practise"}]
     ans = {"topi2_chain": {"chain": [
-        {"seg": 4, "actor": "pupil", "move": "attempt", "quote": "mn trên ac", "correct": False, "what_wrong": "sai cạnh", "skill_node": "H8.03"},
-        {"seg": 5, "actor": "pupil", "move": "attempt", "quote": "sáu mươi chia", "correct": False},       # tutor's line as pupil
-        {"seg": 6, "actor": "pupil", "move": "attempt", "quote": "am trên", "correct": False},             # unclear
-        {"seg": 4, "actor": "pupil", "move": "attempt", "quote": "không có câu này", "correct": False}],
-        "tutor_errors": [{"seg": 5, "quote": "chia mười lăm bằng năm", "what": "60:15=4", "right": "4"}], "unclear": []}}
+        {"seg": 4, "move": "attempt", "correct": False, "what_wrong": "sai cạnh", "skill_node": "H8.03"},
+        {"seg": 5, "move": "attempt", "correct": False},          # a tutor segment filed as a pupil attempt
+        {"seg": 6, "move": "attempt", "correct": False},          # unclear line
+        {"seg": 99, "move": "attempt", "correct": False}],       # outside the problem
+        "unclear": []}}
     chains, dropped = asyncio.run(v2.s2(fake(ans), "m", SEGS, 8, probs))
     c = chains["P1-X2"]["chain"]
-    assert [m["seg"] for m in c] == [4, 6] and c[1]["correct"] is None and c[1]["unclear"]
-    assert len(chains["P1-X2"]["tutor_errors"]) == 1 and len(dropped) == 2
+    assert [(m["seg"], m["actor"], m["quote"]) for m in c] == [(4, "pupil", "mn trên ac"), (6, "pupil", "[KHÔNG RÕ] am trên")]
+    assert c[1]["correct"] is None and c[1]["unclear"] and len(dropped) == 2
+
+
+def test_s2b_keeps_a_tutor_error_only_when_sympy_agrees():
+    probs = [{"id": "P1-X2", "start_seg": 3, "end_seg": 6, "topic": "hệ quả", "phase": "practise"}]
+    ans = {"topi2_tutor_maths": {"tutor_errors": [
+        {"seg": 5, "what": "chấp nhận 60:15 = 5", "right": "4", "claimed": "60/15 = 5", "correct": "60/15 = 4", "sure": True},
+        {"seg": 5, "what": "nói 2*4 = 8 là sai", "right": "", "claimed": "2*4 = 8", "correct": "", "sure": True},
+        {"seg": 3, "what": "lấy tỉ số diện tích bằng tỉ số cạnh", "right": "bình phương tỉ số", "claimed": "", "correct": "", "sure": True}]}}
+    chains = {}
+    dropped = asyncio.run(v2.s2b(fake(ans), "m", SEGS, 8, probs, chains))
+    errs = chains["P1-X2"]["tutor_errors"]
+    assert [(e["seg"], e["verified"]) for e in errs] == [(5, True), (3, False)]
+    assert dropped == [{"step": "S2b", "label": "P1-X2.tutor_errors[1]", "reason": "sympy_disagrees"}]
 
 
 def _chains():

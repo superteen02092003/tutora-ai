@@ -15,7 +15,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r1"
+VERSION = "topi-v2.0-r2"
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
 TUTOR_MOVES = {"hint", "correction", "gives_answer", "explains", "confirms", "asks", "sets_task"}
@@ -85,14 +85,15 @@ async def s1(llm: LLM, model: str, segments: list[dict], grade: Optional[int]) -
 S2_SYSTEM = """You follow ONE problem of a recorded 1:1 maths lesson in Vietnamese as a chain of moves (machine transcript: words may be misheard; [KHÔNG RÕ] = unclear). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
 
 Output ONE JSON object, no markdown:
-{"chain": [{"seg", "actor": "pupil|tutor", "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "quote": "shortest verbatim words", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\""}],
- "tutor_errors": [{"seg", "quote", "what": "the tutor's maths error", "right": "the correct value or rule"}],
+{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\""}],
  "unclear": [segment indices where the pupil's words are too unclear to judge]}
+
+Cite moves by segment index only (no quotes): the words and the speaker are read from that segment. Pupil moves (attempt, answer, question, silent) must be on HS segments, tutor moves on GS segments.
 
 Rules:
 1. Keep the pupil's every attempt or answer on the task, and the tutor's reaction to it. Skip chit-chat.
 2. "correct" is for pupil moves only: judge the maths yourself; a pupil repeating the tutor's words is not an attempt.
-3. Check the tutor's maths too: an arithmetic or rule error by the tutor goes to tutor_errors, not to the pupil.
+3. A wrong step the pupil copies from the tutor is not the pupil's error.
 4. Never judge a pupil move only from a [KHÔNG RÕ] line: put its index in "unclear" and set correct null.
 5. skill_node: the skill the move actually uses (a wrong product is a multiplication skill even inside a geometry task)."""
 
@@ -115,38 +116,83 @@ async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], p
         lo, hi = a, b - 1
         chain = []
         for k, m in enumerate(out.get("chain") or []):
-            s, actor, move = m.get("seg"), m.get("actor"), m.get("move")
+            # r2: the model cites a segment; words and speaker come from the transcript, never from the model.
+            s, move = m.get("seg"), m.get("move")
             sp = segments[s].get("speaker") if isinstance(s, int) and 0 <= s < len(segments) else None
-            ok = (isinstance(s, int) and lo <= s <= hi and quote_in_segment(str(m.get("quote") or ""), segments[s].get("text", ""))
-                  and ((actor == "pupil" and move in PUPIL_MOVES and sp in ("student", "unknown"))
-                       or (actor == "tutor" and move in TUTOR_MOVES and sp in ("tutor", "unknown"))))
+            actor = "pupil" if move in PUPIL_MOVES else ("tutor" if move in TUTOR_MOVES else None)
+            ok = (isinstance(s, int) and lo <= s <= hi and actor is not None
+                  and sp in (("student", "unknown") if actor == "pupil" else ("tutor", "unknown")))
             if not ok:
-                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "quote_speaker_or_seg"})
+                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "speaker_move_or_seg"})
                 continue
-            m = dict(m)
+            m = dict(m, actor=actor, quote=str(segments[s].get("text", ""))[:300])
             if m.get("skill_node") not in known:
                 m["skill_node"] = ""
             if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (out.get("unclear") or []):
                 m["correct"], m["unclear"] = None, True
             chain.append(m)
-        errs = [e for e in out.get("tutor_errors") or []
-                if isinstance(e.get("seg"), int) and lo <= e["seg"] <= hi
-                and quote_in_segment(str(e.get("quote") or ""), segments[e["seg"]].get("text", ""))]
-        return p["id"], {"chain": chain, "tutor_errors": errs}
+        return p["id"], {"chain": chain, "tutor_errors": []}
     results = await asyncio.gather(*(one(p) for p in problems))
     return dict(results), dropped
+
+
+# ---------------------------------------------------------------- S2b the tutor's maths
+S2B_SYSTEM = """You check ONLY the TUTOR's mathematics in one problem of a recorded 1:1 maths lesson in Vietnamese (machine transcript: words may be misheard; numbers may be heard wrong). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
+
+Redo every number and rule the tutor states or accepts, step by step, yourself. Usual traps:
+- similar triangles (or a triangle cut by a midline): areas are in the SQUARE of the side ratio, not the ratio;
+- "two triangles share a height" only when they share a vertex and their bases lie on one line;
+- each multiplication and division the tutor says or accepts from the pupil ("đúng rồi", "ok");
+- which side a midline equals half of; which segments pair in Thales or the angle-bisector ratio;
+- signs, fractions, units.
+
+Output ONE JSON object, no markdown:
+{"tutor_errors": [{"seg": segment index where the error is said or accepted, "what": "the tutor's error, plain Vietnamese", "right": "the correct value or rule", "claimed": "the tutor's wrong equality in SymPy syntax if it is arithmetic (e.g. 60/15 = 5), else \"\"", "correct": "the right equality in SymPy syntax, else \"\"", "sure": true|false}]}
+
+Rules: report only errors you have recomputed; a slip the tutor fixes within a few lines still counts (say so in "what"); if a number may just be misheard, set sure false. [] if the tutor's maths is right."""
+
+
+async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
+              chains: dict, concurrency: int = 6) -> list:
+    sem = asyncio.Semaphore(concurrency)
+    dropped: list = []
+
+    async def one(p: dict) -> None:
+        a, b = p["start_seg"], min(len(segments), p["end_seg"] + 3)
+        if b - a > 400:
+            b = a + 400
+        async with sem:
+            out = await llm(None, model=model, feature="topi2_tutor_maths", system=S2B_SYSTEM, temperature=0.1,
+                            prompt=f"Lớp: {grade}\n\nBài: {p.get('topic')}\n\nĐoạn:\n{_segs(segments, a, b)}")
+        out = out if isinstance(out, dict) else {}
+        kept = []
+        for k, e in enumerate(out.get("tutor_errors") or []):
+            s = e.get("seg")
+            if not (isinstance(s, int) and a <= s < b) or not e.get("what"):
+                dropped.append({"step": "S2b", "label": f"{p['id']}.tutor_errors[{k}]", "reason": "bad_seg"})
+                continue
+            claimed, correct = e.get("claimed") or "", e.get("correct") or ""
+            # Arithmetic claims are re-done by SymPy: the tutor's equality must be false and the fix true.
+            if claimed and (mathcheck.identity_holds(claimed) is not False or (correct and mathcheck.identity_holds(correct) is not True)):
+                dropped.append({"step": "S2b", "label": f"{p['id']}.tutor_errors[{k}]", "reason": "sympy_disagrees"})
+                continue
+            kept.append(dict(e, quote=str(segments[s].get("text", ""))[:300], verified=bool(claimed)))
+        chains.setdefault(p["id"], {"chain": [], "tutor_errors": []})["tutor_errors"] = kept
+    await asyncio.gather(*(one(p) for p in problems))
+    return dropped
 
 
 # ---------------------------------------------------------------- S3 synthesis
 S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
 
 Output ONE JSON object, no markdown:
-{"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\""}],
+{"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\"", "why": "one line: why this is a real gap, or why it is still being learnt or uncertain"}],
  "habits": [{"what": "a learning habit, not maths (focus, presentation, asking why)", "refs": [...]}],
  "slips": [{"what", "ref"}]}
 
 Rules:
 1. A misunderstanding is the SAME wrong idea coming back; cite every pupil move that shows it (wrong or partial attempts, or silence when asked). Group across problems.
+1b. List EVERY distinct misunderstanding you can defend, each skill separately (for example: choosing the theorem, pairing segments, solving the proportion, the angle-bisector ratio, which side a midline halves), including those the pupil gets right later (progress_later true): they are kept to watch, not dropped.
 2. A one-off error the pupil fixes alone once pointed at is a slip, not a misunderstanding.
 3. A problem in phase "teach" whose skill is learnt "today" is the pupil meeting it now: only errors in later problems count.
 4. progress_later: the pupil later does the same thing right on their own (give its ref).
@@ -189,7 +235,7 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
             dropped.append({"step": "S3", "label": f"misunderstanding[{j}]", "reason": "no_valid_pupil_ref_or_node"})
             continue
         prog = mu.get("progress_ref") if mu.get("progress_ref") in moves else ""
-        kept.append({"what": mu.get("what", ""), "skill_node": mu["skill_node"], "refs": refs,
+        kept.append({"what": mu.get("what", ""), "why": mu.get("why", ""), "skill_node": mu["skill_node"], "refs": refs,
                      "problems": sorted({moves[r][0] for r in refs}), "progress_later": bool(mu.get("progress_later")) and bool(prog),
                      "progress_ref": prog})
     habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
@@ -283,6 +329,7 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
     lesson_map, d1 = await s1(llm, model, segments, grade)
     probs = [p for p in lesson_map["problems"] if p.get("phase") != "off_topic"]
     chains, d2 = await s2(llm, model, segments, grade, probs)
+    d2 += await s2b(llm, model, segments, grade, probs, chains)
     synth, d3 = await s3(llm, model, probs, chains)
     gaps = rank(synth, chains, segments, grade)
     written, d4 = await s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
