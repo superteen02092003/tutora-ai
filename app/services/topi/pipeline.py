@@ -39,7 +39,7 @@ async def run(client, req: TopiRunRequest, *, evidence_model: str, write_model: 
     if "report" in req.outputs:
         # Lỗ hổng xếp bằng code (nhanh, tất định) để phần nhận xét phụ huynh nêu đúng lỗ hổng gia sư thấy.
         try:
-            report_gaps = plan_mod.rank_gaps(ev, states, raised, observations)
+            report_gaps = plan_mod.rank_gaps(ev, states, raised, observations, req.grade)
         except Exception:  # pragma: no cover - code thuần, chỉ phòng hờ
             report_gaps = []
         tasks["report"] = report_mod.write(client, model=write_model, evidence=ev,

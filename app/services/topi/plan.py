@@ -32,7 +32,8 @@ QUY TẮC:
 
 def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
               raised: frozenset[str] | set[str] = frozenset(),
-              observations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+              observations: list[dict[str, Any]] | None = None,
+              grade: Optional[int] = None) -> list[dict[str, Any]]:
     """Lỗ hổng = kỹ năng có bằng chứng sai: lỗi trong buổi này, đã sai ở buổi trước,
     hoặc đang ở mức to_do. Kỹ năng "improving" chưa từng sai không phải lỗ hổng: nó
     chỉ chưa đủ buổi để lên standard (luật buổi đầu). `raised`: nút vừa lên standard
@@ -55,9 +56,13 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
         if ev.get("type") == "error" and ev.get("skill_node") in nodes:
             errors.setdefault(ev["skill_node"], []).append(ev)
     state = {s["node"]: s for s in states}
+    # g. Bài làm sai / cần gợi ý chỉ là lỗ hổng khi có KHOẢNH KHẮC SAI của đúng kỹ năng đó: kỹ năng chính
+    # của bài (không phải kỹ năng phụ "also") và trong bài có câu bé trả lời chưa đúng, lời gia sư chỉ lỗi,
+    # hoặc mô tả lỗi đã kiểm. Run 2026-12-07 (Khanh phán): kỹ năng phụ 0 thật / 6; suy từ cả bài 3 thật / 7.
     struggled: dict[str, list[dict]] = {}
     for o in observations or []:
-        if o.get("outcome") in ("wrong", "hint") and o.get("node") in nodes:
+        if (o.get("outcome") in ("wrong", "hint") and o.get("node") in nodes and o.get("source") != "also"
+                and moment(evidence, [o]).get("quote_by")):
             struggled.setdefault(o["node"], []).append(o)
 
     def past_wrong(node: str) -> int:
@@ -71,6 +76,7 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
         n for n, s in state.items() if n in nodes and (
             s.get("level") == "to_do" or (s.get("level") == "improving" and past_wrong(n) > 0))}
     candidates -= set(raised)
+    topic = {ex.get("skill_node") for ex in evidence.get("exercises") or [] if ex.get("skill_node")}
 
     def fixed_alone(ev: dict) -> bool:
         # Bé tự sửa ngay (hoặc sửa được khi gia sư vừa chỉ ra) trong 2 đoạn sau lỗi.
@@ -98,20 +104,26 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
             wrong, right = "", ""  # không chứng minh được bằng SymPy -> không hiện
         problems_now = len({e.get("exercise_id") or f"seg{e.get('seg')}" for e in now})
         concept = any(e.get("error_type") in CONCEPT_ERRORS for e in now)
+        far = isinstance(grade, int) and isinstance(nodes[n].get("grade"), int) and nodes[n]["grade"] <= grade - FAR_BELOW
         rows.append({"node": n, "title": nodes[n]["name_vi"], "wrong": wrong, "right": right,
+                     "mistake": last.get("mistake") or "", "in_topic": n in topic, "far_below": far,
                      "seen_in_lessons": seen(n), "basics_ok": basics_ok,
                      "level": state.get(n, {}).get("level", "to_do"), "quote": last.get("quote", ""), "seg": last.get("seg"),
                      "quote_by": last.get("quote_by") or ("pupil" if errors.get(n) else ""),
                      "confidence": _one_off_slip(_confidence(now, past_wrong(n), fixed_alone), now, past_wrong(n)),
                      "errors_now": problems_now, "concept": concept})
-    rows.sort(key=lambda r: (not r["basics_ok"], -CONFIDENCE_ORDER[r["confidence"]], not r["right"],
-                             not r["concept"], -r["errors_now"], -r["seen_in_lessons"], r["node"]))
+    # h. Mức quan trọng: cùng độ tin cậy thì chủ đề của buổi và kỹ năng gốc gần (1–2 lớp dưới) đứng trước
+    # kỹ năng lớp dưới xa; kỹ năng lớp dưới xa (từ FAR_BELOW lớp trở xuống) không bao giờ là trọng tâm.
+    # Run 2026-12-07 (Khanh): tính nhẩm ở lớp 9 "không phải lỗ hổng chí mạng vì lớp 9 đã được bấm máy
+    # tính"; trọng tâm U29 lớp 5 là H3.02 (lớp 3), Khanh phán không có.
+    rows.sort(key=lambda r: (not r["basics_ok"], -CONFIDENCE_ORDER[r["confidence"]], r["far_below"], not r["in_topic"],
+                             not r["right"], not r["concept"], -r["errors_now"], -r["seen_in_lessons"], r["node"]))
     focus_taken = False
     for i, r in enumerate(rows):
         r["rank"] = i + 1
         if r["confidence"] == "low":
             r["role"] = "watch"  # lỗi một lần / tự sửa: chỉ theo dõi, không bao giờ thành trọng tâm
-        elif not focus_taken and (r["right"] or r["confidence"] == "high"):
+        elif not focus_taken and not r["far_below"] and (r["right"] or r["confidence"] == "high"):
             r["role"] = "focus"
             focus_taken = True
         else:
@@ -127,9 +139,14 @@ TUTOR_MOMENT = ("error_pointed", "gives_answer", "self_answered", "error_resolve
 
 
 def moment(evidence: dict[str, Any], obs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Câu bằng chứng của một lỗ hổng lấy từ bài làm sai / cần gợi ý: ưu tiên câu trả lời chưa đúng của
-    bé, rồi lời gia sư chỉ lỗi hoặc đưa đáp án, trong đúng bài đó. Không có thì để trống (không trích đề)."""
+    """Câu bằng chứng của một lỗ hổng lấy từ bài làm sai / cần gợi ý: ưu tiên mô tả lỗi đã kiểm của bài
+    (mistake, mistake_quote), rồi câu trả lời chưa đúng của bé, rồi lời gia sư chỉ lỗi hoặc đưa đáp án,
+    trong đúng bài đó. Không có thì để trống (không trích đề)."""
     ex_ids = [o.get("exercise_id") for o in obs if o.get("exercise_id")]
+    for ex in reversed(evidence.get("exercises") or []):
+        if ex.get("id") in ex_ids and ex.get("mistake") and ex.get("mistake_quote"):
+            return {"quote": ex["mistake_quote"], "seg": ex.get("mistake_seg"), "quote_by": "lesson",
+                    "mistake": ex["mistake"]}
     pupil = [e for e in evidence.get("pupil_events") or []
              if e.get("exercise_id") in ex_ids and e.get("type") in PUPIL_MOMENT and e.get("quality") in ("partial", "none")]
     tutor = [e for e in evidence.get("tutor_events") or []
@@ -139,6 +156,9 @@ def moment(evidence: dict[str, Any], obs: list[dict[str, Any]]) -> dict[str, Any
             e = found[-1]
             return {"quote": e.get("quote", ""), "seg": e.get("seg"), "quote_by": who}
     return {"quote": "", "seg": (obs[-1].get("seg") if obs else None), "quote_by": ""}
+
+
+FAR_BELOW = 3  # lớp của bé trừ lớp của kỹ năng từ chừng này trở lên: kỹ năng lớp dưới xa
 
 
 # Lỗi hiểu sai (khái niệm, cách làm) xếp trên lỗi sơ suất khi cùng độ tin cậy.
@@ -188,7 +208,7 @@ async def build(client, *, model: str, evidence: dict[str, Any], states: list[di
                 grade: Optional[int], last_homework: Optional[str],
                 raised: frozenset[str] | set[str] = frozenset(),
                 observations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    gaps = rank_gaps(evidence, states, raised, observations)
+    gaps = rank_gaps(evidence, states, raised, observations, grade)
     focus = next((g for g in gaps if g["role"] == "focus"), None)
     # Mọi bài trong buổi, không chỉ 8 bài đầu (L3: 21 bài, dạng cuối buổi bị bỏ); bỏ trùng.
     topics = list(dict.fromkeys(q for ex in (evidence.get("exercises") or []) if (q := ex.get("quote"))))[:MAX_TASKS]

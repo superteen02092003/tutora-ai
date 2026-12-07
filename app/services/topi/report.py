@@ -9,6 +9,7 @@ rồi tự ghép từ danh sách bài); không nghe thấy bài về nhà thì K
 mà nói chưa ghi nhận. Mỗi trường Zalo 100–160 ký tự, code không để quá 200.
 """
 import json
+import re
 from typing import Any, Optional
 
 from .checker import homework_tasks_of, normalise
@@ -45,9 +46,9 @@ def unclear_segs(segments: Optional[list[dict[str, Any]]]) -> set[int]:
 def gap_items(gaps: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Một hai lỗ hổng ưu tiên (độ tin cậy vừa hoặc cao) cho phần nhận xét; lỗi một lần ("low") không
     bao giờ tới phụ huynh. Run 2026-12-07: nhận xét không nhắc lỗ hổng nào Topi tìm ra (GAP-NOTE)."""
-    top = [g for g in gaps or [] if g.get("confidence", "medium") != "low"][:2]
+    top = [g for g in gaps or [] if g.get("confidence", "medium") != "low" and not g.get("far_below")][:2]
     return [{"id": f"G{i+1}", "type": "gap", "skill": g.get("title", ""), "seg": g.get("seg"),
-             "quote": g.get("quote", "")} for i, g in enumerate(top)]
+             "quote": g.get("quote", ""), "mistake": g.get("mistake", "")} for i, g in enumerate(top)]
 
 
 def evidence_items(evidence: dict[str, Any], segments: Optional[list[dict[str, Any]]] = None,
@@ -76,6 +77,21 @@ def quality_line(duration_sec: Optional[int], booked_min: Optional[int]) -> Opti
     return f"{mins}/{booked_min} phút" if booked_min else f"{mins} phút"
 
 
+# i. Mã bằng chứng nội bộ (G1, P14, P2-X3, X3, T5, hw1) không bao giờ hiện cho gia sư hay phụ huynh.
+# Run 2026-12-07: "Con cần ưu tiên G1: luyện đổi đơn vị…" ở 2/5 tin Zalo.
+_IDS = re.compile(r"\s*\(?\b(?:P\d+-X\d+|[GPTX]\d+|hw\d+)\b\)?\s*:?", re.IGNORECASE)
+
+
+def has_ids(text: str) -> bool:
+    return bool(_IDS.search(text or ""))
+
+
+def strip_ids(text: str) -> str:
+    out = _IDS.sub(" ", text or "")
+    out = re.sub(r"\b(ưu tiên)\s+(?=[,.;:]|$)", r"\1", out)
+    return " ".join(out.split()).replace(" ,", ",").replace(" .", ".")
+
+
 def _strip_draft(text: str) -> str:
     """Bỏ chữ "Bản nháp:" mô hình tự thêm vào đầu (run 2026-12-07, U4D)."""
     t = text.lstrip()
@@ -102,6 +118,9 @@ def problems(raw: dict[str, Any], tasks: list[dict[str, Any]], has_gap: bool = F
     out: list[str] = []
     if has_gap and "G1" not in (raw["tutor_notes"].get("cites") or []):
         out.append("tutor_notes không nêu lỗ hổng ưu tiên G1")
+    texts = [raw[k].get("text", "") for k in ("lesson_content", "homework", "tutor_notes")] + list(raw["zalo"].values())
+    if any(has_ids(t) for t in texts):
+        out.append("chữ gửi gia sư hoặc phụ huynh có mã nội bộ (G1, P3, hw1…): chỉ để trong cites, không viết vào chữ")
     hw_ids = [f"hw{i+1}" for i in range(len(tasks))]
     cited = set(raw["homework"].get("cites") or [])
     missing = [h for h in hw_ids if h not in cited]
@@ -167,7 +186,10 @@ async def write(client, *, model: str, evidence: dict[str, Any], duration_sec: O
     if not tasks:
         raw["homework"] = {"text": NO_HW, "cites": []}
         raw["zalo"]["homework"] = NO_HW
-    raw["zalo"] = {k: shorten(v) for k, v in raw["zalo"].items()}
+    # Lưới cuối: dù mô hình vẫn viết mã nội bộ, chữ ra ngoài không bao giờ chứa nó.
+    for k in ("lesson_content", "homework", "tutor_notes"):
+        raw[k]["text"] = strip_ids(raw[k].get("text", ""))
+    raw["zalo"] = {k: shorten(strip_ids(v)) for k, v in raw["zalo"].items()}
     raw["homework_check"] = check
     raw["quality_line"] = quality_line(duration_sec, booked_min)
     return raw

@@ -5,7 +5,7 @@ người chấm gắn; 56 đoạn bị bỏ là kỹ năng lớp dưới, 16 đo
 """
 import asyncio
 
-from app.services.topi import evidence, levels, plan
+from app.services.topi import checker, evidence, levels, plan
 
 
 def _segs(n, step):
@@ -38,50 +38,79 @@ def test_merge_renames_exercises_and_their_events():
     assert m["check_pass_removed"] == 3
 
 
-def test_extract_calls_once_per_part(monkeypatch):
+def test_extract_calls_once_per_part_and_keeps_only_also_nodes_with_their_own_moment(monkeypatch):
     calls = []
 
     async def fake(client, *, prompt, **_):
         calls.append(prompt)
         return {"exercises": [{"id": "X1", "start_seg": 0, "end_seg": 0, "skill_node": "N8.05",
-                               "also_nodes": ["N6.03", "N6.03", "N8.05", "KHÔNG-CÓ"]}]}
+                               "also_nodes": [{"node": "N6.03", "seg": 0, "quote": "câu 0"},
+                                              {"node": "N6.03", "seg": 0, "quote": "câu 0"},
+                                              {"node": "N8.05", "seg": 0, "quote": "câu 0"},
+                                              "N7.01", {"node": "KHÔNG-CÓ", "seg": 0, "quote": "x"},
+                                              {"node": "N7.02", "seg": None, "quote": "x"}]}]}
     monkeypatch.setattr("app.services.topi.evidence.generate_json", fake)
     raw = asyncio.run(evidence.extract(None, model="m", segments=_segs(120, 60), grade=9))
     assert len(calls) == 4
     assert len(raw["exercises"]) == 4
-    # trùng, trùng nút chính và nút không có trong bản đồ đều bị bỏ
-    assert raw["exercises"][0]["also_nodes"] == ["N6.03"]
+    # trùng, trùng nút chính, dạng cũ chỉ có mã, nút lạ và không có đoạn đều bị bỏ
+    assert raw["exercises"][0]["also_nodes"] == [{"node": "N6.03", "seg": 0, "quote": "câu 0"}]
 
 
-def test_also_nodes_become_observations():
-    ev = {"exercises": [{"id": "X1", "start_seg": 3, "quote": "bài 2", "result": "pupil_with_help",
-                         "skill_node": "N9.04", "also_nodes": ["N8.05"]}], "pupil_events": []}
+def test_checker_drops_an_also_node_whose_moment_is_not_in_the_exercise():
+    segs = [{"start": 0, "speaker": "tutor", "text": "bài hai nhé"}, {"start": 5, "speaker": "student", "text": "căn bốn bằng hai"},
+            {"start": 9, "speaker": "student", "text": "em không biết"}]
+    ev = {"exercises": [{"id": "X1", "start_seg": 0, "end_seg": 1, "quote": "bài hai", "skill_node": "N9.04",
+                         "also_nodes": [{"node": "N8.05", "seg": 1, "quote": "căn bốn bằng hai"},
+                                        {"node": "N9.06", "seg": 1, "quote": "căn bốn bằng hai"},
+                                        {"node": "N7.01", "seg": 2, "quote": "em không biết"}],
+                         "mistake": "nhầm căn", "mistake_seg": 1, "mistake_quote": "không có câu này"}]}
+    ex = checker.check_evidence(ev, segs)["exercises"][0]
+    assert [a["node"] for a in ex["also_nodes"]] == ["N8.05"]  # N9.06 dùng lại khoảnh khắc, N7.01 ngoài bài
+    assert ex["mistake"] == "" and ex["mistake_quote"] is None
+
+
+def test_also_nodes_become_observations_marked_also():
+    ev = {"exercises": [{"id": "X1", "start_seg": 3, "quote": "bài 2", "result": "pupil_with_help", "skill_node": "N9.04",
+                         "also_nodes": [{"node": "N8.05", "seg": 4, "quote": "căn bốn"}]}], "pupil_events": []}
     obs = levels.apply(ev, [], "2026-12-07", grade=9)["observations"]
-    assert {(o["node"], o["outcome"]) for o in obs} == {("N9.04", "hint"), ("N8.05", "hint")}
+    assert {(o["node"], o["outcome"], o.get("source")) for o in obs} == {("N9.04", "hint", None), ("N8.05", "hint", "also")}
+    assert [o["seg"] for o in obs if o["node"] == "N8.05"] == [4]
 
 
 def test_also_node_with_its_own_error_is_wrong_once():
     ev = {"exercises": [{"id": "X1", "start_seg": 3, "quote": "bài 2", "result": "pupil_with_help",
-                         "skill_node": "N9.04", "also_nodes": ["N8.05"]}],
+                         "skill_node": "N9.04", "also_nodes": [{"node": "N8.05", "seg": 4, "quote": "căn bốn"}]}],
           "pupil_events": [{"type": "error", "exercise_id": "X1", "skill_node": "N8.05"}]}
     obs = [o for o in levels.apply(ev, [], "2026-12-07", grade=9)["observations"] if o["node"] == "N8.05"]
     assert [o["outcome"] for o in obs] == ["wrong"]
 
 
-def test_wrong_or_hinted_exercise_is_a_gap_without_an_error_event():
-    ev = {"exercises": [], "pupil_events": [{"type": "response", "seg": 4}]}
-    obs = [{"node": "N9.04", "outcome": "hint", "seg": 3, "quote": "bài 2"},
-           {"node": "N9.15", "outcome": "wrong", "seg": 9, "quote": "bài 5"},
-           {"node": "N9.05", "outcome": "alone", "seg": 12, "quote": "bài 6"}]
+def test_also_node_observation_never_makes_a_gap():
+    ev = {"exercises": [{"id": "X1"}],
+          "pupil_events": [{"type": "response", "seg": 4, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai x"}]}
+    obs = [{"node": "N8.05", "outcome": "wrong", "exercise_id": "X1", "seg": 4, "quote": "căn bốn", "source": "also"}]
+    assert plan.rank_gaps(ev, [], observations=obs) == []
+
+
+def test_wrong_or_hinted_exercise_is_a_gap_only_with_an_error_moment():
+    ev = {"exercises": [{"id": "X1"}, {"id": "X2"}, {"id": "X3"}],
+          "pupil_events": [{"type": "response", "seg": 4, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai"},
+                           {"type": "response", "seg": 10, "exercise_id": "X2", "quality": "none", "quote": "em không biết"}]}
+    obs = [{"node": "N9.04", "outcome": "hint", "exercise_id": "X1", "seg": 3},
+           {"node": "N9.15", "outcome": "wrong", "exercise_id": "X2", "seg": 9},
+           {"node": "N9.06", "outcome": "wrong", "exercise_id": "X3", "seg": 15},  # không có khoảnh khắc sai
+           {"node": "N9.05", "outcome": "alone", "exercise_id": "X1", "seg": 12}]
     assert plan.rank_gaps(ev, []) == []  # trước: chỉ đếm "error"
-    nodes = {g["node"] for g in plan.rank_gaps(ev, [], observations=obs)}
-    assert nodes == {"N9.04", "N9.15"}
+    assert {g["node"] for g in plan.rank_gaps(ev, [], observations=obs)} == {"N9.04", "N9.15"}
 
 
 def test_hint_on_a_standard_skill_is_not_a_gap_but_wrong_is():
     states = [{"node": "N9.04", "level": "standard"}, {"node": "N9.15", "level": "standard"}]
-    obs = [{"node": "N9.04", "outcome": "hint"}, {"node": "N9.15", "outcome": "wrong"}]
-    assert {g["node"] for g in plan.rank_gaps({}, states, observations=obs)} == {"N9.15"}
+    ev = {"tutor_events": [{"type": "error_pointed", "seg": 2, "exercise_id": "X1", "quote": "sai rồi"},
+                           {"type": "error_pointed", "seg": 6, "exercise_id": "X2", "quote": "xem lại"}]}
+    obs = [{"node": "N9.04", "outcome": "hint", "exercise_id": "X1"}, {"node": "N9.15", "outcome": "wrong", "exercise_id": "X2"}]
+    assert {g["node"] for g in plan.rank_gaps(ev, states, observations=obs)} == {"N9.15"}
 
 
 def test_one_off_arithmetic_slip_is_never_the_focus():
@@ -98,6 +127,18 @@ def test_same_slip_in_two_problems_still_counts():
     assert plan.rank_gaps(ev, [])[0]["confidence"] == "high"
 
 
+def test_far_lower_grade_skill_is_never_the_focus_and_ranks_after_the_topic():
+    ev = {"exercises": [{"id": "X1", "skill_node": "N9.04"}, {"id": "X2", "skill_node": "N9.04"}],
+          "pupil_events": [
+              {"type": "error", "seg": 5, "exercise_id": "X1", "skill_node": "N5.04", "error_type": "concept", "quote": "a"},
+              {"type": "error", "seg": 9, "exercise_id": "X2", "skill_node": "N5.04", "error_type": "concept", "quote": "b"},
+              {"type": "error", "seg": 12, "exercise_id": "X1", "skill_node": "N9.04", "error_type": "concept", "quote": "c"},
+              {"type": "error", "seg": 15, "exercise_id": "X2", "skill_node": "N9.04", "error_type": "concept", "quote": "d"}]}
+    gaps = plan.rank_gaps(ev, [], grade=9)
+    assert [(g["node"], g["role"]) for g in gaps] == [("N9.04", "focus"), ("N5.04", "next")]
+    assert gaps[1]["far_below"] and not gaps[0]["far_below"]
+
+
 def test_gap_from_a_hinted_exercise_quotes_the_pupil_not_the_task():
     ev = {"exercises": [{"id": "X1", "start_seg": 2, "quote": "CÂU BA NÀY"}],
           "pupil_events": [{"type": "response", "seg": 4, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai x"}],
@@ -107,10 +148,18 @@ def test_gap_from_a_hinted_exercise_quotes_the_pupil_not_the_task():
     assert (g["quote"], g["quote_by"], g["seg"]) == ("bằng hai x", "pupil", 4)
 
 
-def test_gap_without_any_moment_quotes_nothing_rather_than_the_task():
+def test_gap_uses_the_checked_mistake_description_first():
+    ev = {"exercises": [{"id": "X1", "start_seg": 2, "quote": "CÂU BA", "mistake": "dùng công thức diện tích khi đề hỏi chu vi",
+                         "mistake_seg": 6, "mistake_quote": "ba phẩy mười bốn nhân năm nhân năm"}],
+          "pupil_events": [{"type": "response", "seg": 4, "exercise_id": "X1", "quality": "partial", "quote": "bằng hai x"}]}
+    obs = [{"node": "H5.03", "outcome": "wrong", "exercise_id": "X1", "seg": 2}]
+    g = plan.rank_gaps(ev, [], observations=obs)[0]
+    assert g["mistake"] == "dùng công thức diện tích khi đề hỏi chu vi" and g["seg"] == 6
+
+
+def test_wrong_exercise_without_any_moment_is_not_a_gap():
     obs = [{"node": "N9.04", "outcome": "wrong", "exercise_id": "X1", "seg": 2, "quote": "CÂU BA NÀY"}]
-    g = plan.rank_gaps({"exercises": [], "pupil_events": []}, [], observations=obs)[0]
-    assert g["quote"] == "" and g["quote_by"] == ""
+    assert plan.rank_gaps({"exercises": [], "pupil_events": []}, [], observations=obs) == []
 
 
 from app.services.topi import report  # noqa: E402
@@ -138,3 +187,13 @@ def test_report_must_name_the_top_gap_and_drops_draft_label():
     assert raw["tutor_notes"]["text"] == "con làm tốt" and raw["zalo"]["notes"] == "c"
     assert "tutor_notes không nêu lỗ hổng ưu tiên G1" in report.problems(raw, [], has_gap=True)
     assert report.problems(raw, [], has_gap=False) == []
+
+
+def test_internal_ids_never_reach_tutor_or_parent_text():
+    assert report.strip_ids("Con cần ưu tiên G1: luyện đổi đơn vị độ dài.") == "Con cần ưu tiên luyện đổi đơn vị độ dài."
+    assert not report.has_ids(report.strip_ids("G1 P14 P2-X3 X3 T5 hw1 Gia sư"))
+    assert not report.has_ids("Con học hình thang, lớp 5, định lí Pytago")
+    raw = report._clean({"lesson_content": {"text": "a", "cites": []}, "homework": {"text": "b", "cites": []},
+                         "tutor_notes": {"text": "c", "cites": ["G1"]},
+                         "zalo": {"content": "a", "homework": "b", "notes": "Con cần ưu tiên G1: x"}}, {"G1"})
+    assert any("mã nội bộ" in p for p in report.problems(raw, [], has_gap=True))

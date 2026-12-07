@@ -140,6 +140,23 @@ def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> 
                 # Không chứng minh được đề bài -> không tin nút kỹ năng gắn với bài này.
                 dropped.append({"label": f"exercises[{i}].skill_node", "reason": "quote_not_in_segment"})
                 ex["quote"], ex["skill_node"], ex["also_nodes"] = "", "", []
+
+            def in_ex(seg: Any, quote: Any) -> bool:
+                return (isinstance(seg, int) and a <= seg <= b and bool(quote)
+                        and quote_in_segment(str(quote), segments[seg].get("text", "")))
+            # Kỹ năng phụ: khoảnh khắc riêng phải nằm trong bài và có thật; không dùng lại khoảnh khắc của nút khác.
+            also, used = [], set()
+            for j, o in enumerate(ex.get("also_nodes") or []):
+                if isinstance(o, dict) and in_ex(o.get("seg"), o.get("quote")) and o["seg"] not in used:
+                    also.append(o)
+                    used.add(o["seg"])
+                else:
+                    dropped.append({"label": f"exercises[{i}].also_nodes[{j}]", "reason": "no_own_moment"})
+            ex["also_nodes"] = also
+            # Mô tả lỗi chỉ giữ khi câu chứng minh có thật trong bài.
+            if ex.get("mistake") and not in_ex(ex.get("mistake_seg"), ex.get("mistake_quote")):
+                dropped.append({"label": f"exercises[{i}].mistake", "reason": "quote_not_in_segment"})
+                ex["mistake"], ex["mistake_seg"], ex["mistake_quote"] = "", None, None
             exercises.append(ex)
         else:
             dropped.append({"label": f"exercises[{i}]", "reason": "bad_seg"})
