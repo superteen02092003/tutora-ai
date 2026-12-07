@@ -21,17 +21,18 @@ You label; you never score. Output ONE JSON object, no markdown.
 5. "homework_tasks": EVERY homework task the tutor sets, one entry per task, in the order said: {seg, quote, task, due, due_seg, due_quote}. "quote" = the tutor's verbatim words that set THIS task; "task" = a short plain description of it (e.g. "5 bài phân tích đa thức trên phiếu"); "due" = the deadline as said (e.g. "trước thứ Sáu"), null if none was said; "due_seg"/"due_quote" = the segment and verbatim words that state the deadline (often a later segment), null if none. One sentence that sets two tasks gives two entries with the same seg. Homework set or repeated anywhere in the lesson counts, not only at the end. [] if no homework is set.
 4b. error_type: "sign_or_bracket" = a sign or bracket slip on a step the pupil knows (e.g. writes −(a − b) as −a − b); "method" = the wrong procedure or rule for the task (e.g. adds the denominators when adding fractions); "calculation" = an arithmetic slip (e.g. 7 × 8 = 54).
 6. "flags": {type: tutor_math_error_uncorrected|criticism_person, seg, quote}.
+6b. "taught_today": [{node, seg, quote}]: each skill the tutor INTRODUCES or EXPLAINS AS NEW in this lesson (a rule, formula or method the pupil is meeting now), with the first segment and verbatim words of the tutor's explanation. Not a reminder of something learnt before, not a homework check. [] if none.
 7. Not audible, not labelled. Nothing about attention, memory, mood or any condition.
 8. Check pass: re-read every label and its quote; remove any whose quote does not show it. Put the number removed in "check_pass_removed".
 
-Schema: {"exercises": [], "tutor_events": [], "pupil_events": [], "homework_tasks": [], "flags": [], "check_pass_removed": 0}"""
+Schema: {"exercises": [], "tutor_events": [], "pupil_events": [], "homework_tasks": [], "flags": [], "taught_today": [], "check_pass_removed": 0}"""
 
 
 # Một lần gọi cho cả buổi 2 tiếng làm mô hình làm tắt phần cuối: H9M (115 phút) chỉ được
 # trích tới phút 88; H9HG (106 phút) một lần ra 0 bài tập vì mọi mốc đoạn đều sai (bad_seg)
 # (toptutor-main, run 2026-12-07). Buổi dài hơn CHUNK_SEC được gửi thành nhiều phần.
 CHUNK_SEC = 1800
-LIST_KEYS = ("exercises", "tutor_events", "pupil_events", "homework_tasks", "flags")
+LIST_KEYS = ("exercises", "tutor_events", "pupil_events", "homework_tasks", "flags", "taught_today")
 
 
 def chunks(segments: list[dict[str, Any]], chunk_sec: float = CHUNK_SEC) -> list[tuple[int, int]]:
@@ -100,4 +101,11 @@ async def extract(client, *, model: str, segments: list[dict[str, Any]], grade: 
     for ev in raw.get("pupil_events") or []:
         if ev.get("skill_node") and ev["skill_node"] not in known:
             ev["skill_node"] = ""
+    # j. Kỹ năng dạy mới trong buổi: giữ lần giảng đầu tiên của mỗi nút có trong bản đồ.
+    taught: dict[str, dict] = {}
+    for t in raw.get("taught_today") or []:
+        if isinstance(t, dict) and t.get("node") in known and isinstance(t.get("seg"), int) and t.get("quote"):
+            if t["node"] not in taught or t["seg"] < taught[t["node"]]["seg"]:
+                taught[t["node"]] = {"node": t["node"], "seg": t["seg"], "quote": t["quote"]}
+    raw["taught_today"] = sorted(taught.values(), key=lambda t: t["seg"])
     return raw

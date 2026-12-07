@@ -51,9 +51,18 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
     events = evidence.get("pupil_events") or []
     fixes = [e.get("seg") for e in events
              if e.get("type") == "self_correction" and isinstance(e.get("seg"), int)]
+    # j. Kỹ năng gia sư DẠY MỚI trong buổi (taught_today, câu giảng đã kiểm): bé cần gợi ý khi đang học là
+    # bình thường, không phải lỗ hổng. Chỉ lần sai SAU câu giảng mới được đếm; cần gợi ý thì không đếm.
+    # Run 2026-12-07 (Khanh phán): trọng tâm sai ở 3/4 buổi đều là chủ đề chính đang được dạy (N9.15, H8.03, H5.02).
+    taught = {t["node"]: t["seg"] for t in evidence.get("taught_today") or []
+              if isinstance(t, dict) and t.get("node") in nodes and isinstance(t.get("seg"), int)}
+
+    def after_teaching(node: str, seg: Any) -> bool:
+        return node not in taught or (isinstance(seg, int) and seg > taught[node])
+
     errors: dict[str, list[dict]] = {}
     for ev in events:
-        if ev.get("type") == "error" and ev.get("skill_node") in nodes:
+        if ev.get("type") == "error" and ev.get("skill_node") in nodes and after_teaching(ev["skill_node"], ev.get("seg")):
             errors.setdefault(ev["skill_node"], []).append(ev)
     state = {s["node"]: s for s in states}
     # g. Bài làm sai / cần gợi ý chỉ là lỗ hổng khi có KHOẢNH KHẮC SAI của đúng kỹ năng đó: kỹ năng chính
@@ -63,6 +72,9 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
     for o in observations or []:
         if (o.get("outcome") in ("wrong", "hint") and o.get("node") in nodes and o.get("source") != "also"
                 and moment(evidence, [o]).get("quote_by")):
+            if o["node"] in taught and (o.get("outcome") == "hint"
+                                        or not after_teaching(o["node"], moment(evidence, [o]).get("seg"))):
+                continue
             struggled.setdefault(o["node"], []).append(o)
 
     def past_wrong(node: str) -> int:
@@ -107,6 +119,7 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
         far = isinstance(grade, int) and isinstance(nodes[n].get("grade"), int) and nodes[n]["grade"] <= grade - FAR_BELOW
         rows.append({"node": n, "title": nodes[n]["name_vi"], "wrong": wrong, "right": right,
                      "mistake": last.get("mistake") or "", "in_topic": n in topic, "far_below": far,
+                     "taught_today": n in taught,
                      "seen_in_lessons": seen(n), "basics_ok": basics_ok,
                      "level": state.get(n, {}).get("level", "to_do"), "quote": last.get("quote", ""), "seg": last.get("seg"),
                      "quote_by": last.get("quote_by") or ("pupil" if errors.get(n) else ""),
@@ -123,7 +136,8 @@ def rank_gaps(evidence: dict[str, Any], states: list[dict[str, Any]],
         r["rank"] = i + 1
         if r["confidence"] == "low":
             r["role"] = "watch"  # lỗi một lần / tự sửa: chỉ theo dõi, không bao giờ thành trọng tâm
-        elif not focus_taken and not r["far_below"] and (r["right"] or r["confidence"] == "high"):
+        elif (not focus_taken and not r["far_below"] and (r["right"] or r["confidence"] == "high")
+              and not (r["taught_today"] and r["confidence"] != "high")):
             r["role"] = "focus"
             focus_taken = True
         else:

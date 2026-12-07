@@ -197,3 +197,44 @@ def test_internal_ids_never_reach_tutor_or_parent_text():
                          "tutor_notes": {"text": "c", "cites": ["G1"]},
                          "zalo": {"content": "a", "homework": "b", "notes": "Con cần ưu tiên G1: x"}}, {"G1"})
     assert any("mã nội bộ" in p for p in report.problems(raw, [], has_gap=True))
+
+
+# --- j. a skill taught as new today is learning, not a gap, until it goes wrong after the explanation
+
+def _taught_lesson():
+    return {
+        "taught_today": [{"node": "H8.03", "seg": 10, "quote": "định lí ta lét"}],
+        "exercises": [{"id": "X1", "skill_node": "H8.03"}, {"id": "X2", "skill_node": "H8.03"}, {"id": "X3", "skill_node": "H8.03"}],
+        "pupil_events": [
+            {"type": "error", "seg": 5, "exercise_id": "X1", "skill_node": "H8.03", "error_type": "concept", "quote": "trước khi giảng"},
+            {"type": "response", "seg": 14, "exercise_id": "X2", "quality": "partial", "quote": "ad trên ab"},
+            {"type": "response", "seg": 30, "exercise_id": "X3", "quality": "none", "quote": "em không biết"},
+        ],
+    }
+
+
+def test_taught_today_hints_and_errors_before_the_explanation_are_not_gaps():
+    ev = _taught_lesson()
+    obs = [{"node": "H8.03", "outcome": "hint", "exercise_id": "X2", "seg": 12}]
+    assert plan.rank_gaps(ev, [], observations=obs, grade=8) == []
+
+
+def test_taught_today_wrong_after_the_explanation_is_a_gap_but_not_the_focus_unless_repeated():
+    ev = _taught_lesson()
+    obs = [{"node": "H8.03", "outcome": "wrong", "exercise_id": "X3", "seg": 28}]
+    g = plan.rank_gaps(ev, [], observations=obs, grade=8)
+    assert [(x["node"], x["taught_today"], x["role"]) for x in g] == [("H8.03", True, "next")]
+
+
+def test_taught_today_wrong_twice_after_the_explanation_can_be_the_focus():
+    ev = _taught_lesson()
+    ev["pupil_events"] += [{"type": "error", "seg": 40, "exercise_id": "X2", "skill_node": "H8.03", "error_type": "concept", "quote": "a"},
+                           {"type": "error", "seg": 45, "exercise_id": "X3", "skill_node": "H8.03", "error_type": "concept", "quote": "b"}]
+    g = plan.rank_gaps(ev, [], grade=8)
+    assert (g[0]["node"], g[0]["confidence"], g[0]["role"]) == ("H8.03", "high", "focus")
+
+
+def test_checker_keeps_taught_today_only_with_the_tutors_words():
+    segs = [{"start": 0, "speaker": "tutor", "text": "hôm nay học định lí ta lét"}, {"start": 5, "speaker": "student", "text": "dạ"}]
+    ev = {"taught_today": [{"node": "H8.03", "seg": 0, "quote": "định lí ta lét"}, {"node": "H8.04", "seg": 1, "quote": "đồng dạng"}]}
+    assert [t["node"] for t in checker.check_evidence(ev, segs)["taught_today"]] == ["H8.03"]

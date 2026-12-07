@@ -161,5 +161,14 @@ def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> 
         else:
             dropped.append({"label": f"exercises[{i}]", "reason": "bad_seg"})
     out["exercises"] = exercises
+    # j. Kỹ năng dạy mới: câu giảng phải có thật ở đoạn đó.
+    taught = []
+    for i, t in enumerate(evidence.get("taught_today") or []):
+        s = t.get("seg") if isinstance(t, dict) else None
+        if isinstance(s, int) and 0 <= s < len(segments) and quote_in_segment(str(t.get("quote") or ""), segments[s].get("text", "")):
+            taught.append(t)
+        else:
+            dropped.append({"label": f"taught_today[{i}]", "reason": "quote_not_in_segment"})
+    out["taught_today"] = taught
     out["check"] = {"kept": kept_total, "dropped": dropped, "speaker_unknown": unknown_total}
     return out
