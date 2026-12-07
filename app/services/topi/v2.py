@@ -1,0 +1,294 @@
+"""Topi v2 — bốn bước nhỏ chép cách suy luận của Opus trên một buổi (toptutor-main, convergence loop, vòng 1,
+2026-12-08): S1 bản đồ buổi học, S2 chuỗi từng bài, S3 tổng hợp điểm hiểu sai, S4 viết. Mỗi bước trả JSON và
+code kiểm (câu trích, người nói, phạm vi) trước khi bước sau đọc. Xếp lỗ hổng là code.
+
+Gọi: `await run(client, segments, grade, model=..., llm=generate_json)`; `llm` thay được (ví dụ một model khác
+trả lời đúng các prompt này) để so cùng một cấu trúc.
+"""
+import asyncio
+import json
+from typing import Any, Awaitable, Callable, Optional
+
+from . import mathcheck, skill_map
+from .checker import check_homework, quote_in_segment
+from .evidence import chunks
+from .llm import generate_json
+from .report import has_ids, shorten, strip_ids
+
+VERSION = "topi-v2.0-r1"
+FAR_BELOW = 3
+PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
+TUTOR_MOVES = {"hint", "correction", "gives_answer", "explains", "confirms", "asks", "sets_task"}
+LLM = Callable[..., Awaitable[Any]]
+
+
+def _t(sec: float) -> str:
+    s = int(sec or 0)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _segs(segments: list[dict], a: int, b: int) -> str:
+    sp = {"tutor": "GS", "student": "HS"}
+    return json.dumps([{"i": i, "t": _t(segments[i].get("start", 0)), "sp": sp.get(segments[i].get("speaker"), "?"),
+                        "x": segments[i].get("text", "")} for i in range(a, b)], ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- S1 lesson map
+S1_SYSTEM = """You map one part of a recorded 1:1 maths lesson in Vietnamese (a machine transcript: words may be misheard; text starting [KHÔNG RÕ] was unclear to the machine). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}. You also get the skill map node list.
+
+Output ONE JSON object, no markdown:
+{"problems": [{"id": "X1", "start_seg", "end_seg", "phase": "teach|practise|review|homework_check|off_topic", "topic": "short Vietnamese description of the task", "skill_node": "the ONE node id it mainly practises, or \"\"", "learnt": "today|before|unknown", "learnt_seg": i or null, "learnt_quote": "verbatim tutor words that show it is new today or was learnt before (e.g. 'học rồi mấy hôm trước'), or \"\""}],
+ "homework_tasks": [{"seg", "quote", "task", "due", "due_seg", "due_quote"}],
+ "lesson_end_seg": i or null}
+
+Rules:
+1. A problem is one task posed (read out, named "bài 3", "câu b") and everything said on it until the next task: attempts, hints, corrections. Teaching a new rule with a worked example is phase "teach". Talk not about maths is "off_topic".
+2. "learnt": "today" only if the tutor introduces the rule as new now; "before" if the tutor says or shows it was learnt earlier (reminding, "nhớ lại", "học rồi"); else "unknown". Quote the tutor's words.
+3. homework_tasks: only tasks the tutor sets to do at home, each with the tutor's verbatim words; due only if the tutor states a deadline (then due_seg and due_quote are verbatim). [] if none.
+4. Every quote is the shortest verbatim words copied from that segment."""
+
+
+async def s1(llm: LLM, model: str, segments: list[dict], grade: Optional[int]) -> tuple[dict, list]:
+    nodes = skill_map.prompt_list(grade)
+
+    async def one(a: int, b: int) -> dict:
+        out = await llm(None, model=model, feature="topi2_map", system=S1_SYSTEM, temperature=0.1,
+                        prompt=f"Lớp: {grade}\n\nNút kỹ năng (id — tên — dấu hiệu):\n{nodes}\n\nĐoạn:\n{_segs(segments, a, b)}")
+        return out if isinstance(out, dict) else {}
+    parts = await asyncio.gather(*(one(a, b) for a, b in chunks(segments)))
+    known = skill_map.by_id()
+    problems, hw, dropped, end = [], [], [], None
+    for n, part in enumerate(parts, 1):
+        for p in part.get("problems") or []:
+            a, b = p.get("start_seg"), p.get("end_seg")
+            if not (isinstance(a, int) and isinstance(b, int) and 0 <= a <= b < len(segments)):
+                dropped.append({"step": "S1", "label": p.get("id"), "reason": "bad_seg"})
+                continue
+            p = dict(p, id=f"P{n}-{p.get('id')}")
+            if p.get("skill_node") not in known:
+                p["skill_node"] = ""
+            ls, lq = p.get("learnt_seg"), p.get("learnt_quote") or ""
+            if p.get("learnt") in ("today", "before") and not (isinstance(ls, int) and 0 <= ls < len(segments)
+                                                               and quote_in_segment(lq, segments[ls].get("text", ""))):
+                dropped.append({"step": "S1", "label": f"{p['id']}.learnt", "reason": "quote_not_in_segment"})
+                p["learnt"], p["learnt_seg"], p["learnt_quote"] = "unknown", None, ""
+            problems.append(p)
+        hw += part.get("homework_tasks") or []
+        if isinstance(part.get("lesson_end_seg"), int):
+            end = part["lesson_end_seg"]
+    tasks, hw_drop = check_homework({"homework_tasks": hw}, segments)
+    dropped += [dict(d, step="S1") for d in hw_drop]
+    return {"problems": sorted(problems, key=lambda p: p["start_seg"]), "homework_tasks": tasks, "lesson_end_seg": end}, dropped
+
+
+# ---------------------------------------------------------------- S2 problem chains
+S2_SYSTEM = """You follow ONE problem of a recorded 1:1 maths lesson in Vietnamese as a chain of moves (machine transcript: words may be misheard; [KHÔNG RÕ] = unclear). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
+
+Output ONE JSON object, no markdown:
+{"chain": [{"seg", "actor": "pupil|tutor", "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "quote": "shortest verbatim words", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\""}],
+ "tutor_errors": [{"seg", "quote", "what": "the tutor's maths error", "right": "the correct value or rule"}],
+ "unclear": [segment indices where the pupil's words are too unclear to judge]}
+
+Rules:
+1. Keep the pupil's every attempt or answer on the task, and the tutor's reaction to it. Skip chit-chat.
+2. "correct" is for pupil moves only: judge the maths yourself; a pupil repeating the tutor's words is not an attempt.
+3. Check the tutor's maths too: an arithmetic or rule error by the tutor goes to tutor_errors, not to the pupil.
+4. Never judge a pupil move only from a [KHÔNG RÕ] line: put its index in "unclear" and set correct null.
+5. skill_node: the skill the move actually uses (a wrong product is a multiplication skill even inside a geometry task)."""
+
+
+async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
+             concurrency: int = 6) -> tuple[dict, list]:
+    nodes = skill_map.prompt_list(grade)
+    sem = asyncio.Semaphore(concurrency)
+    known = skill_map.by_id()
+    dropped: list = []
+
+    async def one(p: dict) -> tuple[str, dict]:
+        a, b = p["start_seg"], min(len(segments), p["end_seg"] + 3)
+        if b - a > 400:
+            b = a + 400
+        async with sem:
+            out = await llm(None, model=model, feature="topi2_chain", system=S2_SYSTEM, temperature=0.1,
+                            prompt=f"Lớp: {grade}\n\nBài: {p.get('topic')} (giai đoạn {p.get('phase')})\n\nNút kỹ năng:\n{nodes}\n\nĐoạn:\n{_segs(segments, a, b)}")
+        out = out if isinstance(out, dict) else {}
+        lo, hi = a, b - 1
+        chain = []
+        for k, m in enumerate(out.get("chain") or []):
+            s, actor, move = m.get("seg"), m.get("actor"), m.get("move")
+            sp = segments[s].get("speaker") if isinstance(s, int) and 0 <= s < len(segments) else None
+            ok = (isinstance(s, int) and lo <= s <= hi and quote_in_segment(str(m.get("quote") or ""), segments[s].get("text", ""))
+                  and ((actor == "pupil" and move in PUPIL_MOVES and sp in ("student", "unknown"))
+                       or (actor == "tutor" and move in TUTOR_MOVES and sp in ("tutor", "unknown"))))
+            if not ok:
+                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "quote_speaker_or_seg"})
+                continue
+            m = dict(m)
+            if m.get("skill_node") not in known:
+                m["skill_node"] = ""
+            if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (out.get("unclear") or []):
+                m["correct"], m["unclear"] = None, True
+            chain.append(m)
+        errs = [e for e in out.get("tutor_errors") or []
+                if isinstance(e.get("seg"), int) and lo <= e["seg"] <= hi
+                and quote_in_segment(str(e.get("quote") or ""), segments[e["seg"]].get("text", ""))]
+        return p["id"], {"chain": chain, "tutor_errors": errs}
+    results = await asyncio.gather(*(one(p) for p in problems))
+    return dict(results), dropped
+
+
+# ---------------------------------------------------------------- S3 synthesis
+S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
+
+Output ONE JSON object, no markdown:
+{"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\""}],
+ "habits": [{"what": "a learning habit, not maths (focus, presentation, asking why)", "refs": [...]}],
+ "slips": [{"what", "ref"}]}
+
+Rules:
+1. A misunderstanding is the SAME wrong idea coming back; cite every pupil move that shows it (wrong or partial attempts, or silence when asked). Group across problems.
+2. A one-off error the pupil fixes alone once pointed at is a slip, not a misunderstanding.
+3. A problem in phase "teach" whose skill is learnt "today" is the pupil meeting it now: only errors in later problems count.
+4. progress_later: the pupil later does the same thing right on their own (give its ref).
+5. Do not use a tutor's own error as the pupil's; tutor errors are listed apart.
+6. Only refs from the input."""
+
+
+def _s3_input(problems: list[dict], chains: dict) -> str:
+    rows = []
+    for p in problems:
+        c = chains.get(p["id"]) or {}
+        rows.append({"problem": p["id"], "topic": p.get("topic"), "phase": p.get("phase"), "skill_node": p.get("skill_node"),
+                     "learnt": p.get("learnt"),
+                     "moves": [{"ref": f"{p['id']}#{k}", "actor": m["actor"], "move": m["move"], "correct": m.get("correct"),
+                                "what_wrong": m.get("what_wrong", ""), "skill_node": m.get("skill_node", ""), "quote": m.get("quote", "")}
+                               for k, m in enumerate(c.get("chain") or [])],
+                     "tutor_errors": [e.get("what") for e in c.get("tutor_errors") or []]})
+    return json.dumps(rows, ensure_ascii=False)
+
+
+async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[dict, list]:
+    out = await llm(None, model=model, feature="topi2_synth", system=S3_SYSTEM, temperature=0.1,
+                    prompt="Các bài và nước đi:\n" + _s3_input(problems, chains))
+    out = out if isinstance(out, dict) else {}
+    moves = {f"{pid}#{k}": (pid, m) for pid, c in chains.items() for k, m in enumerate(c.get("chain") or [])}
+    pinfo = {p["id"]: p for p in problems}
+    known = skill_map.by_id()
+    dropped, kept = [], []
+    for j, mu in enumerate(out.get("misunderstandings") or []):
+        refs = []
+        for r in mu.get("refs") or []:
+            pid, m = moves.get(r, (None, None))
+            if not m or m["actor"] != "pupil" or m.get("unclear") or m.get("correct") not in (False, "partial") and m.get("move") != "silent":
+                continue
+            p = pinfo.get(pid, {})
+            if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
+                continue
+            refs.append(r)
+        if not refs or mu.get("skill_node") not in known:
+            dropped.append({"step": "S3", "label": f"misunderstanding[{j}]", "reason": "no_valid_pupil_ref_or_node"})
+            continue
+        prog = mu.get("progress_ref") if mu.get("progress_ref") in moves else ""
+        kept.append({"what": mu.get("what", ""), "skill_node": mu["skill_node"], "refs": refs,
+                     "problems": sorted({moves[r][0] for r in refs}), "progress_later": bool(mu.get("progress_later")) and bool(prog),
+                     "progress_ref": prog})
+    habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
+    slips = [s for s in out.get("slips") or [] if s.get("ref") in moves]
+    return {"misunderstandings": kept, "habits": habits, "slips": slips}, dropped
+
+
+def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) -> list[dict]:
+    """Code: confidence and focus. high = shown in ≥ 2 problems; medium = one problem, no progress later;
+    low = one problem with progress later (watch). A skill FAR_BELOW grades under the pupil's is never the focus."""
+    known = skill_map.by_id()
+    moves = {f"{pid}#{k}": m for pid, c in chains.items() for k, m in enumerate(c.get("chain") or [])}
+    rows = []
+    for mu in synth["misunderstandings"]:
+        n = len(mu["problems"])
+        conf = "high" if n >= 2 else ("medium" if not mu["progress_later"] else "low")
+        node = known[mu["skill_node"]]
+        far = isinstance(grade, int) and isinstance(node.get("grade"), int) and node["grade"] <= grade - FAR_BELOW
+        first = moves[mu["refs"][0]]
+        rows.append({"node": mu["skill_node"], "title": node["name_vi"], "mistake": mu["what"], "confidence": conf,
+                     "far_below": far, "problems": n, "refs": mu["refs"],
+                     "moments": [{"seg": moves[r]["seg"], "t": _t(segments[moves[r]["seg"]].get("start", 0)), "quote": moves[r].get("quote", ""),
+                                  "what_wrong": moves[r].get("what_wrong", "")} for r in mu["refs"]],
+                     "seg": first["seg"], "quote": first.get("quote", ""), "progress_later": mu["progress_later"]})
+    order = {"high": 0, "medium": 1, "low": 2}
+    rows.sort(key=lambda r: (order[r["confidence"]], r["far_below"], -r["problems"], r["node"]))
+    focus_taken = False
+    for i, r in enumerate(rows):
+        r["rank"] = i + 1
+        if r["confidence"] == "low":
+            r["role"] = "watch"
+        elif not focus_taken and not r["far_below"]:
+            r["role"], focus_taken = "focus", True
+        else:
+            r["role"] = "next"
+    return rows
+
+
+# ---------------------------------------------------------------- S4 writers
+S4_SYSTEM = """You write, in Vietnamese, what a tutoring assistant app gives after one 1:1 maths lesson, ONLY from the checked findings you get (no transcript). Address the tutor as "bạn", the pupil as "em" in tutor text and "con" in parent text. No codes, no ids, no markdown, no maths symbols in parent text.
+
+Output ONE JSON object:
+{"zalo": {"content": "", "homework": "", "notes": ""},
+ "tips": {"did_well": {"text", "seg"}, "try_next": {"text", "seg"}, "talk_more": {"text", "seg"}},
+ "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy"}]}
+
+Rules:
+- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words.
+- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment: what the tutor did, and what to do instead (or keep doing). If a tutor maths error is given, try_next addresses it first.
+- check: exactly 2 NEW short problems for the focus misunderstanding, with answers, in SymPy syntax (* for times, ** for power). [] if there is no focus."""
+
+
+async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth: dict, chains: dict,
+             homework: list[dict], segments: list[dict]) -> tuple[dict, list]:
+    cands = []
+    for pid, c in chains.items():
+        for m in c.get("chain") or []:
+            if m["actor"] == "tutor":
+                cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", "")})
+    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or []]
+    shown = [g for g in gaps if g["role"] != "watch"]
+    payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
+               "focus": next(({"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "focus"), None),
+               "other_gaps": [{"skill": g["title"], "mistake": g["mistake"]} for g in shown if g["role"] != "focus"],
+               "habits": [h.get("what") for h in synth.get("habits") or []],
+               "homework": [{"task": t.get("task"), "due": t.get("due")} for t in homework],
+               "tutor_errors": [{"t": e["t"], "what": e.get("what"), "right": e.get("right")} for e in terr],
+               "candidate_moments": cands[:120]}
+    out = await llm(None, model=model, feature="topi2_write", system=S4_SYSTEM, temperature=0.3,
+                    prompt=json.dumps(payload, ensure_ascii=False))
+    out = out if isinstance(out, dict) else {}
+    dropped = []
+    cand_segs = {c["seg"]: c for c in cands}
+    tips = {}
+    for k in ("did_well", "try_next", "talk_more"):
+        v = (out.get("tips") or {}).get(k) or {}
+        if isinstance(v, dict) and v.get("text") and v.get("seg") in cand_segs:
+            tips[k] = {"text": strip_ids(v["text"]), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
+                       "t": cand_segs[v["seg"]]["t"]}
+        elif v:
+            dropped.append({"step": "S4", "label": f"tips.{k}", "reason": "seg_not_a_candidate_moment"})
+    z = out.get("zalo") or {}
+    zalo = {k: shorten(strip_ids(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
+    if not homework:
+        zalo["homework"] = "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần."
+    check = [c for c in out.get("check") or [] if mathcheck.verify(c.get("problem"), c.get("answer"))][:2]
+    return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
+
+
+async def run(client, segments: list[dict], grade: Optional[int], *, model: str, llm: LLM = generate_json) -> dict:
+    lesson_map, d1 = await s1(llm, model, segments, grade)
+    probs = [p for p in lesson_map["problems"] if p.get("phase") != "off_topic"]
+    chains, d2 = await s2(llm, model, segments, grade, probs)
+    synth, d3 = await s3(llm, model, probs, chains)
+    gaps = rank(synth, chains, segments, grade)
+    written, d4 = await s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
+    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0)), problem=pid) for pid, c in chains.items() for e in c.get("tutor_errors") or []]
+    return {"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
+            "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
+                     "check": written["check"]},
+            "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
+            "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}
