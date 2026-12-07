@@ -303,7 +303,8 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
                "habits": [h.get("what") for h in synth.get("habits") or []],
                "homework": [{"task": t.get("task"), "due": t.get("due")} for t in homework],
                "tutor_errors": [{"t": e["t"], "what": e.get("what"), "right": e.get("right")} for e in terr],
-               "candidate_moments": cands[:120]}
+               # r2 fix: candidates spread over the whole lesson (the first 120 had cut tips off after ~0:52).
+               "candidate_moments": sorted(cands, key=lambda c: c["seg"])[:: max(1, len(cands) // 120 + (len(cands) % 120 > 0))]}
     out = await llm(None, model=model, feature="topi2_write", system=S4_SYSTEM, temperature=0.3,
                     prompt=json.dumps(payload, ensure_ascii=False))
     out = out if isinstance(out, dict) else {}
