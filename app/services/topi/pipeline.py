@@ -35,9 +35,16 @@ async def run(client, req: TopiRunRequest, *, evidence_model: str, write_model: 
     raised = frozenset(c["node"] for c in (skills or {}).get("proposed_changes", [])
                        if c.get("to") in ("standard", "mastered"))
     tasks: dict[str, Any] = {}
+    observations = (skills or {}).get("observations") or []
     if "report" in req.outputs:
+        # Lỗ hổng xếp bằng code (nhanh, tất định) để phần nhận xét phụ huynh nêu đúng lỗ hổng gia sư thấy.
+        try:
+            report_gaps = plan_mod.rank_gaps(ev, states, raised, observations)
+        except Exception:  # pragma: no cover - code thuần, chỉ phòng hờ
+            report_gaps = []
         tasks["report"] = report_mod.write(client, model=write_model, evidence=ev,
-                                           duration_sec=req.duration_sec, booked_min=req.booked_min)
+                                           duration_sec=req.duration_sec, booked_min=req.booked_min,
+                                           segments=segments, gaps=report_gaps)
     if "plan" in req.outputs:
         tasks["plan"] = plan_mod.build(client, model=write_model, evidence=ev, states=states, grade=req.grade,
                                        last_homework=req.last_homework.quote if req.last_homework else None,

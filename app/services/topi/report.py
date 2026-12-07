@@ -24,21 +24,48 @@ QUY TẮC:
 - Không chép đề bài; viết cụ thể dạng bài đã học. Không nhắc buổi trước. Không khẳng định tiến bộ dài hạn. Không thông tin nhạy cảm. Không viết tắt. Gọi "con" khi viết cho phụ huynh. Không dùng từ chỉ giới tính.
 - Mỗi trường có mảng "cites" gồm id bằng chứng làm căn cứ (vd "X1", "P3", "T5", "hw").
 - homework: nêu MỌI bài về nhà (mọi id hw1, hw2, …) và hạn nộp của bài nào có hạn (trường "due"), cites gồm MỌI id hw. Nếu danh sách không có id hw nào thì ghi đúng "{NO_HW}"
-- tutor_notes là BẢN NHÁP để gia sư sửa: một điều con làm tốt và một điều con cần luyện tiếp, từ bằng chứng. Không có căn cứ thì ghi đúng "Không có nhận xét thêm."
+- tutor_notes (gia sư sẽ sửa trước khi gửi; KHÔNG viết chữ "Bản nháp"): một điều con làm tốt và một điều con cần luyện tiếp, từ bằng chứng. Nếu danh sách có lỗ hổng ưu tiên (id G1, G2), "điều cần luyện tiếp" PHẢI là G1, nói bằng lời phụ huynh hiểu (tên kỹ năng, không mã), và cites có "G1"; zalo.notes cũng nêu G1. Không có căn cứ thì ghi đúng "Không có nhận xét thêm."
+- Câu trích nghe vô nghĩa (máy nghe sai, ví dụ "chép tám file") thì không chép lại; nói theo ý đã rõ, hoặc bỏ qua.
 - Không viết dòng thời lượng, không viết chân trang: hệ thống tự thêm.
 - zalo: ba trường content, homework, notes; mỗi trường 1–2 câu hoàn chỉnh, 100–160 ký tự, không bao giờ quá 160; văn bản thuần, không markdown, không ký hiệu toán, không emoji, không xuống dòng. zalo.homework giữ MỌI hạn nộp.
 
 Schema: {"lesson_content": {"text": "", "cites": []}, "homework": {"text": "", "cites": []}, "tutor_notes": {"text": "", "cites": []}, "zalo": {"content": "", "homework": "", "notes": ""}}"""
 
 
-def evidence_items(evidence: dict[str, Any]) -> list[dict[str, Any]]:
-    """Đánh id ổn định: X* bài tập, T* sự kiện gia sư, P* sự kiện học sinh, hw câu giao bài."""
-    items = [dict(ex, id=ex.get("id") or f"X{i+1}") for i, ex in enumerate(evidence.get("exercises") or [])]
-    items += [dict(ev, id=f"T{i+1}") for i, ev in enumerate(evidence.get("tutor_events") or [])]
-    items += [dict(ev, id=f"P{i+1}") for i, ev in enumerate(evidence.get("pupil_events") or [])]
+UNCLEAR = "[KHÔNG RÕ]"
+
+
+def unclear_segs(segments: Optional[list[dict[str, Any]]]) -> set[int]:
+    """Đoạn máy không chắc (cờ `unclear`, hoặc chữ bắt đầu bằng [KHÔNG RÕ]): không làm căn cứ cho báo cáo
+    phụ huynh. Run 2026-12-07 (toptutor-main): "chép tám file ở phần ngày 2 tháng 12" lọt vào báo cáo."""
+    return {i for i, s in enumerate(segments or [])
+            if s.get("unclear") or str(s.get("text") or "").lstrip().upper().startswith(UNCLEAR)}
+
+
+def gap_items(gaps: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Một hai lỗ hổng ưu tiên (độ tin cậy vừa hoặc cao) cho phần nhận xét; lỗi một lần ("low") không
+    bao giờ tới phụ huynh. Run 2026-12-07: nhận xét không nhắc lỗ hổng nào Topi tìm ra (GAP-NOTE)."""
+    top = [g for g in gaps or [] if g.get("confidence", "medium") != "low"][:2]
+    return [{"id": f"G{i+1}", "type": "gap", "skill": g.get("title", ""), "seg": g.get("seg"),
+             "quote": g.get("quote", "")} for i, g in enumerate(top)]
+
+
+def evidence_items(evidence: dict[str, Any], segments: Optional[list[dict[str, Any]]] = None,
+                   gaps: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    """Đánh id ổn định: X* bài tập, T* sự kiện gia sư, P* sự kiện học sinh, hw câu giao bài, G* lỗ hổng
+    ưu tiên. Sự kiện trên đoạn không rõ bị bỏ (id các mục còn lại giữ nguyên)."""
+    bad = unclear_segs(segments)
+    items = [dict(ex, id=ex.get("id") or f"X{i+1}") for i, ex in enumerate(evidence.get("exercises") or [])
+             if ex.get("start_seg") not in bad]
+    items += [dict(ev, id=f"T{i+1}") for i, ev in enumerate(evidence.get("tutor_events") or []) if ev.get("seg") not in bad]
+    items += [dict(ev, id=f"P{i+1}") for i, ev in enumerate(evidence.get("pupil_events") or []) if ev.get("seg") not in bad]
+    items += gap_items(gaps)
     for i, t in enumerate(homework_tasks_of(evidence)):
-        items.append({"id": f"hw{i+1}", "type": "homework_given", "seg": t.get("seg"), "quote": t.get("quote"),
-                      "task": t.get("task"), "due": t.get("due")})
+        heard = t.get("seg") not in bad
+        items.append({"id": f"hw{i+1}", "type": "homework_given", "seg": t.get("seg"),
+                      "quote": t.get("quote") if heard else "",
+                      "task": t.get("task") if heard else "một bài gia sư giao (bản ghi chưa nghe rõ nội dung)",
+                      "due": t.get("due")})
     return items
 
 
@@ -49,20 +76,32 @@ def quality_line(duration_sec: Optional[int], booked_min: Optional[int]) -> Opti
     return f"{mins}/{booked_min} phút" if booked_min else f"{mins} phút"
 
 
+def _strip_draft(text: str) -> str:
+    """Bỏ chữ "Bản nháp:" mô hình tự thêm vào đầu (run 2026-12-07, U4D)."""
+    t = text.lstrip()
+    for head in ("Bản nháp:", "Bản nháp -", "BẢN NHÁP:"):
+        if t.startswith(head):
+            return t[len(head):].lstrip()
+    return text
+
+
 def _clean(raw: dict[str, Any], ids: set[str]) -> dict[str, Any]:
     raw = dict(raw)  # never change the model's answer in place
     for key in ("lesson_content", "homework", "tutor_notes"):
         part = dict(raw[key]) if isinstance(raw.get(key), dict) else {"text": str(raw.get(key) or ""), "cites": []}
+        part["text"] = _strip_draft(str(part.get("text") or ""))
         part["cites"] = [c for c in part.get("cites") or [] if c in ids]
         raw[key] = part
     zalo = raw.get("zalo") if isinstance(raw.get("zalo"), dict) else {}
-    raw["zalo"] = {k: " ".join(str(zalo.get(k) or "").split()) for k in ("content", "homework", "notes")}
+    raw["zalo"] = {k: _strip_draft(" ".join(str(zalo.get(k) or "").split())) for k in ("content", "homework", "notes")}
     return raw
 
 
-def problems(raw: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str]:
+def problems(raw: dict[str, Any], tasks: list[dict[str, Any]], has_gap: bool = False) -> list[str]:
     """Những lỗi code bắt được trong một bản báo cáo; rỗng = qua."""
     out: list[str] = []
+    if has_gap and "G1" not in (raw["tutor_notes"].get("cites") or []):
+        out.append("tutor_notes không nêu lỗ hổng ưu tiên G1")
     hw_ids = [f"hw{i+1}" for i in range(len(tasks))]
     cited = set(raw["homework"].get("cites") or [])
     missing = [h for h in hw_ids if h not in cited]
@@ -100,22 +139,24 @@ def shorten(text: str, limit: int = ZALO_MAX) -> str:
 
 
 async def write(client, *, model: str, evidence: dict[str, Any], duration_sec: Optional[int],
-                booked_min: Optional[int]) -> dict[str, Any]:
-    items = evidence_items(evidence)
+                booked_min: Optional[int], segments: Optional[list[dict[str, Any]]] = None,
+                gaps: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    items = evidence_items(evidence, segments, gaps)
     tasks = homework_tasks_of(evidence)
     ids = {it["id"] for it in items}
+    has_gap = "G1" in ids
     system = SYSTEM.replace("{NO_HW}", NO_HW)
     prompt = "Bằng chứng:\n" + json.dumps(items, ensure_ascii=False)
     raw = _clean(await generate_json(client, model=model, feature="topi_report", system=system,
                                      prompt=prompt, temperature=0.3), ids)
-    found = problems(raw, tasks)
+    found = problems(raw, tasks, has_gap)
     check = "ok"
     if found:
         # Gọi lại một lần, nêu đúng lỗi.
         retry = prompt + "\n\nBản trước bị chặn vì: " + "; ".join(found) + ". Viết lại, sửa đúng các lỗi này."
         raw = _clean(await generate_json(client, model=model, feature="topi_report", system=system,
                                          prompt=retry, temperature=0.2), ids)
-        found = problems(raw, tasks)
+        found = problems(raw, tasks, has_gap)
         check = "retried"
     if tasks and any("homework" in f for f in found):
         # Lần hai vẫn sót: ghép từ danh sách bài đã kiểm, không để phụ huynh thiếu bài.

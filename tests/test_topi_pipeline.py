@@ -44,7 +44,7 @@ TIPS = {"did_well": {"text": "Bạn chỉ ra dòng sai rồi để em tự sửa
 REPORT = {"lesson_content": {"text": "Con luyện bỏ ngoặc.", "cites": ["X1", "Z9"]},
           "homework": {"text": "5 bài phân tích đa thức và đọc trước bài hằng đẳng thức, nộp trước thứ Sáu.",
                        "cites": ["hw1", "hw2"]},
-          "tutor_notes": {"text": "Con tự sửa dấu.", "cites": ["P2"]},
+          "tutor_notes": {"text": "Con tự sửa dấu; cần luyện bỏ ngoặc.", "cites": ["P2", "G1"]},
           "zalo": {"content": "a", "homework": "Con làm 5 bài phân tích đa thức và đọc trước bài mới, trước thứ Sáu.",
                    "notes": "c"}}
 

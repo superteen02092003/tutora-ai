@@ -111,3 +111,30 @@ def test_gap_without_any_moment_quotes_nothing_rather_than_the_task():
     obs = [{"node": "N9.04", "outcome": "wrong", "exercise_id": "X1", "seg": 2, "quote": "CÂU BA NÀY"}]
     g = plan.rank_gaps({"exercises": [], "pupil_events": []}, [], observations=obs)[0]
     assert g["quote"] == "" and g["quote_by"] == ""
+
+
+from app.services.topi import report  # noqa: E402
+
+
+def test_report_evidence_leaves_out_unclear_segments_and_carries_top_gap():
+    segs = [{"start": 0, "speaker": "tutor", "text": "bài một"},
+            {"start": 5, "speaker": "tutor", "text": "[KHÔNG RÕ] chép tám file"},
+            {"start": 9, "speaker": "student", "text": "bằng hai x"}]
+    ev = {"exercises": [], "tutor_events": [{"type": "question_open", "seg": 1, "quote": "chép tám file"}],
+          "pupil_events": [{"type": "response", "seg": 2, "quote": "bằng hai x"}],
+          "homework_tasks": [{"seg": 1, "quote": "chép tám file", "task": "chép tám file"}]}
+    gaps = [{"title": "Rút gọn biểu thức chứa căn", "confidence": "medium", "seg": 2, "quote": "bằng hai x"},
+            {"title": "Bảng nhân", "confidence": "low", "seg": 2, "quote": "x"}]
+    items = report.evidence_items(ev, segs, gaps)
+    ids = {i["id"] for i in items}
+    assert "T1" not in ids and "P1" in ids
+    assert [i["skill"] for i in items if i["type"] == "gap"] == ["Rút gọn biểu thức chứa căn"]
+
+
+def test_report_must_name_the_top_gap_and_drops_draft_label():
+    raw = report._clean({"lesson_content": {"text": "a", "cites": []}, "homework": {"text": "b", "cites": []},
+                         "tutor_notes": {"text": "Bản nháp: con làm tốt", "cites": ["P1"]},
+                         "zalo": {"content": "a", "homework": "b", "notes": "Bản nháp: c"}}, {"P1", "G1"})
+    assert raw["tutor_notes"]["text"] == "con làm tốt" and raw["zalo"]["notes"] == "c"
+    assert "tutor_notes không nêu lỗ hổng ưu tiên G1" in report.problems(raw, [], has_gap=True)
+    assert report.problems(raw, [], has_gap=False) == []
