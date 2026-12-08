@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r9"
+VERSION = "topi-v2.0-r9b"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -262,7 +262,7 @@ Output ONE JSON object, no markdown:
  "slips": [{"what", "ref"}]}
 
 Rules:
-1. Moves with "independent" false inside new teaching do not count. A misunderstanding is the SAME wrong idea coming back in SEPARATE attempts; cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
+1. Moves with "independent" false inside new teaching do not count. A misunderstanding is one wrong idea, shown in ONE attempt or several (code counts the attempts: one becomes a check for next lesson, two or more a gap; never leave out a wrong idea because it was seen once); cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
 1b. List EVERY distinct misunderstanding you can defend, each skill separately (for example: choosing the theorem, pairing segments, solving the proportion, the angle-bisector ratio, which side a midline halves), including those the pupil gets right later (progress_later true): they are kept to watch, not dropped.
 2. Only pupil moves with status candidate_misconception, and tutor corrections with "corrects", can make a misunderstanding. Moves marked slip, reactivation or learning_new go to "slips" or are left out; a reactivation is never a gap.
 2b. Name the wrong procedure ("procedure"); a misunderstanding needs a procedure that explains every move you cite.
