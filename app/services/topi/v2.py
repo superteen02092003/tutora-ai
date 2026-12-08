@@ -326,7 +326,10 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
             r["role"], focus_taken = "focus", True
         else:
             r["role"] = "next"
-    return rows
+    # r5: one skill is shown once; a watch row for a skill already shown as focus or next is dropped
+    # (U29, round 5: H5.02 came back as both focus and watch).
+    shown = {r["node"] for r in rows if r["role"] != "watch"}
+    return [r for r in rows if r["role"] != "watch" or r["node"] not in shown]
 
 
 # ---------------------------------------------------------------- S4 writers

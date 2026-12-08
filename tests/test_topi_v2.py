@@ -176,3 +176,11 @@ def test_vote_keeps_majority_gaps_and_focus():
                 "tutor_errors": [], "report": {}, "tips": {}}
     out = v2.vote([r([("H5.02", "focus"), ("N5.06", "next")]), r([("H5.02", "focus")]), r([("H8.03", "focus")])])
     assert [(g["node"], g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("H5.02", "focus", 2)]
+
+
+def test_rank_shows_one_skill_once():
+    synth = {"misunderstandings": [
+        {"what": "a", "skill_node": "H8.03", "problems": ["P1-X1", "P1-X2"], "refs": ["P1-X1#0", "P1-X2#0"], "progress_later": False},
+        {"what": "b", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": True}]}
+    gaps = v2.rank(synth, _chains(), SEGS, 8)
+    assert [(g["node"], g["role"]) for g in gaps] == [("H8.03", "focus")]
