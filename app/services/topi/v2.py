@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r8"
+VERSION = "topi-v2.0-r9"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -143,10 +143,28 @@ async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], p
                 m["skill_node"] = ""
             if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (out.get("unclear") or []):
                 m["correct"], m["unclear"] = None, True
+            if root_scope_misread(m, segments[s].get("text", "")):
+                # r9: the prompt rule did not hold (H9HG round 8, 1:35:21): "căn x cộng một" read as √(x + 1).
+                m["correct"], m["unclear"], m["corrects"] = None, True, ""
+                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "root_scope_misread"})
             chain.append(m)
         return p["id"], {"chain": chain, "tutor_errors": []}
     results = await asyncio.gather(*(one(p) for p in problems))
     return dict(results), dropped
+
+
+_ROOT_OVER_SUM = re.compile(r"(√|căn)\s*\(\s*[^()]*[+\-−][^()]*\)", re.IGNORECASE)
+
+
+def root_scope_misread(m: dict, said: str) -> bool:
+    """A move whose error rests on a root over a sum (√(x + 1)) while the words only say "căn x cộng ..." with no
+    "căn của" / "căn bậc hai của": spoken Vietnamese puts the root on the next term only, so the error is Topi's
+    reading, not the pupil's."""
+    text = f"{m.get('what_wrong') or ''} {m.get('corrects') or ''}"
+    if not _ROOT_OVER_SUM.search(text):
+        return False
+    up = str(said).upper()
+    return "CĂN" in up and "CỦA" not in up
 
 
 # ---------------------------------------------------------------- S2b the tutor's maths
@@ -157,7 +175,9 @@ Redo every number and rule the tutor states or accepts, step by step, yourself. 
 - "two triangles share a height" only when they share a vertex and their bases lie on one line;
 - each multiplication and division the tutor says or accepts from the pupil ("đúng rồi", "ok");
 - which side a midline equals half of; which segments pair in Thales or the angle-bisector ratio;
-- signs, fractions, units.
+- signs, fractions, units;
+- percent and fraction direction: "A bằng 80% của B" means A = 0.8 × B, so B = A ÷ 0.8; check the tutor does not reverse it, nor accept a pupil's reversed one;
+- judge a rule within the problem being worked on: a rule stated for this problem's own case (for example a numerator that cannot be negative) is not an error because it would fail in general.
 
 Output ONE JSON object, no markdown:
 {"tutor_errors": [{"seg": segment index where the error is said or accepted, "what": "the tutor's error, plain Vietnamese", "right": "the correct value or rule", "claimed": "the tutor's wrong equality in SymPy syntax if it is arithmetic (e.g. 60/15 = 5), else \"\"", "correct": "the right equality in SymPy syntax, else \"\"", "sure": true|false, "self_corrected": true|false}]}
@@ -324,6 +344,15 @@ def clean(text: str) -> str:
     return " ".join(_FOREIGN.sub(" ", strip_ids(text)).split())
 
 
+def _readable(problem, answer) -> bool:
+    """True when SymPy can parse both sides, so a False from mathcheck.verify means a wrong answer, not unreadable."""
+    try:
+        parts = [x for x in str(problem or "").split("=") if x.strip()] + [x.split("=")[-1] for x in str(answer or "").split(",") if x.strip()]
+        return bool(parts) and all(mathcheck._parse(mathcheck._clean(x)) is not None for x in parts)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) -> list[dict]:
     """Code: confidence and focus. high = shown in ≥ 2 problems; medium = one problem, no progress later;
     low = one problem with progress later (watch). A skill FAR_BELOW grades under the pupil's is never the focus."""
@@ -439,7 +468,18 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     zalo = {k: shorten(clean(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
     if not homework:
         zalo["homework"] = "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần."
-    check = [c for c in out.get("check") or [] if mathcheck.verify(c.get("problem"), c.get("answer"))][:2 + MAX_CHECKS]
+    check = []
+    for c in out.get("check") or []:
+        if not str(c.get("say") or "").strip():
+            continue
+        ok = mathcheck.verify(c.get("problem"), c.get("answer"))
+        if ok is False and _readable(c.get("problem"), c.get("answer")):
+            dropped.append({"step": "S4", "label": "check", "reason": "sympy_wrong_answer"})
+            continue
+        # r9: inequalities, geometry and radical equations are not SymPy-readable; they were all dropped, so three
+        # of five lessons had no check question (round 8). Keep them, marked unchecked, for the tutor to read.
+        check.append(dict(c, checked=bool(ok)))
+    check = check[:2 + MAX_CHECKS]
     return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
 
 

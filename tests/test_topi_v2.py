@@ -104,7 +104,8 @@ def test_s4_tip_must_sit_on_a_candidate_moment_and_text_has_no_ids():
     assert list(out["tips"]) == ["did_well"] and out["tips"]["did_well"]["quote"] == "không phải ac mà là ab"
     assert "G1" not in out["zalo"]["notes"] and out["zalo"]["homework"].startswith("Bản ghi chưa ghi nhận")
     assert [c["answer"] for c in out["check"]] == ["12"]
-    assert dropped == [{"step": "S4", "label": "tips.try_next", "reason": "seg_not_a_candidate_moment"}]
+    assert {"step": "S4", "label": "tips.try_next", "reason": "seg_not_a_candidate_moment"} in dropped
+    assert all(d["reason"] in ("seg_not_a_candidate_moment", "sympy_wrong_answer") for d in dropped)  # r9 logs a wrong check answer
 
 
 # --- round 4: statuses, a second piece of evidence, tutor errors shown only when sure and not self-corrected
@@ -239,3 +240,12 @@ def test_r8_one_attempt_is_a_check_and_the_vote_keeps_at_most_two():
                    r([("H5.02", "focus", "0:35:40")]), r([("H5.02", "focus", "0:35:40"), ("N3.05", "check", "1:38:00"), ("H3.01", "check", "0:10:00")])])
     roles = [(g["node"], g["role"]) for g in out["plan"]["gaps"]]
     assert roles[0] == ("H5.02", "focus") and len([x for x in roles if x[1] == "check"]) == 2
+
+
+def test_r9_root_scope_and_unreadable_check_questions():
+    m = {"what_wrong": "em coi √(x + 1) = 2 rồi trừ 1"}
+    assert v2.root_scope_misread(m, "CĂN X CỘNG MỘT BẰNG HAI") is True
+    assert v2.root_scope_misread(m, "CĂN CỦA X CỘNG MỘT BẰNG HAI") is False
+    assert v2.root_scope_misread({"what_wrong": "nhân 20 với 15"}, "HAI MƯƠI NHÂN MƯỜI LĂM") is False
+    assert v2._readable("x**2 - 4", "(x-2)*(x+2)") is True
+    assert v2._readable("sqrt(x) - 2 > 0 voi x >= 0", "x > 4") is False
