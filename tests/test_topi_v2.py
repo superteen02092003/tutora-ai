@@ -249,3 +249,22 @@ def test_r9_root_scope_and_unreadable_check_questions():
     assert v2.root_scope_misread({"what_wrong": "nhân 20 với 15"}, "HAI MƯƠI NHÂN MƯỜI LĂM") is False
     assert v2._readable("x**2 - 4", "(x-2)*(x+2)") is True
     assert v2._readable("sqrt(x) - 2 > 0 voi x >= 0", "x > 4") is False
+
+
+def test_r10_rulebook_m2_slip_m6_star_t1_one_tutor_error():
+    ch = _chains()
+    ch["P1-X1"]["chain"][0]["help"] = "pointed"
+    ch["P1-X2"]["chain"].append({"seg": 6, "actor": "pupil", "move": "answer", "correct": True, "skill_node": "H8.03", "quote": "x"})
+    ans = {"topi2_synth": {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"], "progress_later": False}]}}
+    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))
+    assert synth["misunderstandings"][0]["refs"] == ["P1-X2#0"]  # M2: pointed at, right elsewhere -> slip
+    res = {"chains": {"P1-X1": {"chain": [{"seg": 1, "actor": "pupil", "correct": False, "skill_node": "H8.03", "help": "answer"}]},
+                      "P2-X1": {"chain": [{"seg": 7, "actor": "pupil", "correct": True, "skill_node": "H8.03"}]}},
+           "map": {"problems": [{"id": "P1-X1"}, {"id": "P2-X1"}]},
+           "plan": {"gaps": [{"node": "H8.03", "role": "focus", "refs": ["P1-X1#0"], "moments": [{"seg": 1}]}]},
+           "tutor_errors": [{"seg": 2, "problem": "P9", "sure": True}, {"seg": 3, "problem": "P1-X1", "sure": True}]}
+    out = v2.apply_rulebook(res, [{"start": i * 10} for i in range(10)])
+    g = out["plan"]["gaps"][0]
+    assert g["level"] == "improving" and g["star"]["seg"] == 7 and "M6" in g["rules"]
+    assert [e["shown"] for e in out["tutor_errors"]] == [False, True]  # T1: the one on the focus problem
+    assert out["tutor_stats"]["gave_answer_share"] == 1.0

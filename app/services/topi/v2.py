@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r9"
+VERSION = "topi-v2.0-r10"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -87,7 +87,7 @@ async def s1(llm: LLM, model: str, segments: list[dict], grade: Optional[int]) -
 S2_SYSTEM = """You follow ONE problem of a recorded 1:1 maths lesson in Vietnamese as a chain of moves (machine transcript: words may be misheard; [KHÔNG RÕ] = unclear). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
 
 Output ONE JSON object, no markdown:
-{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\"", "status": "for a wrong or partial pupil move ONLY, one of: slip | reactivation | learning_new | candidate_misconception", "one_token": true|false, "corrects": "for a tutor correction or gives_answer ONLY: the pupil's error it corrects, plain Vietnamese, else \"\"", "independent": true|false}],
+{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\"", "status": "for a wrong or partial pupil move ONLY, one of: slip | reactivation | learning_new | candidate_misconception", "one_token": true|false, "corrects": "for a tutor correction or gives_answer ONLY: the pupil's error it corrects, plain Vietnamese, else \"\"", "independent": true|false, "help": "for a wrong or partial pupil move, and a tutor move with corrects: none | pointed | hint | answer"}],
  "unclear": [segment indices where the pupil's words are too unclear to judge]}
 
 Cite moves by segment index only (no quotes): the words and the speaker are read from that segment. Pupil moves (attempt, answer, question, silent) must be on HS segments, tutor moves on GS segments.
@@ -106,6 +106,7 @@ Rules:
 7. one_token: true if the error rests on a single word or number that could be misheard or misspoken.
 8. corrects: the pupil's words are often missing, unclear or put under the tutor's voice. When the tutor corrects the pupil or gives the answer BECAUSE the pupil got something wrong ("sai rồi", "chưa đúng", "phải là …", "em quên …", "điều kiện chung phải là …", "sao lại …"), keep that tutor move and write in "corrects" what the pupil got wrong, with its skill_node, even when the pupil's own wrong move is not in the transcript. Leave it "" when the tutor only explains, asks, or fixes their own slip.
 9. independent: default true. false ONLY when the tutor is explaining a method or idea that is NEW in this lesson and the pupil's move is part of that explanation (finishing the tutor's sentence, thinking aloud while the new rule is shown). Answering the tutor's question by applying something learnt before (a formula, a rule from an earlier lesson) is independent true, even when the tutor asks step by step.
+11. help (rulebook M1, M2, T3): what it took to get the step right after this error. none = the pupil fixed it alone; pointed = the tutor only said it is wrong or "check again", with no content; hint = the tutor gave a method or content hint (which rule, which step, a sign, a formula); answer = the tutor gave the step or the answer. A tutor correction or gives_answer that names the pupil's error is "answer" or "hint".
 10. what_wrong / corrects: copy numbers and expressions exactly as said in the segment (do not replace a spoken number with the right one); a root covers only what is said under it (căn x cộng một = √x + 1)."""
 
 
@@ -315,6 +316,9 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
                 continue
             if m.get("status") in ("slip", "reactivation", "learning_new"):  # r4: never a gap
                 continue
+            # r10, rulebook M2: fixed alone or once pointed at, on a skill done right elsewhere today: a slip.
+            if m.get("help") in ("none", "pointed") and _right_elsewhere(pid, m, chains, pinfo):
+                continue
             refs.append(r)
         # r4: a move resting on one word or number counts only with another, not one-token, move beside it.
         if refs and all(moves[r][1].get("one_token") and moves[r][1]["actor"] == "pupil" for r in refs):
@@ -342,6 +346,49 @@ _FOREIGN = re.compile(r"[\u0370-\u03FF\u0400-\u052F\u0590-\u06FF\u0E00-\u0E7F\u3
 def clean(text: str) -> str:
     """strip_ids, and drop any run of a non-Latin script (Hebrew, Cyrillic, CJK, Thai...) the model let slip."""
     return " ".join(_FOREIGN.sub(" ", strip_ids(text)).split())
+
+
+def _right_elsewhere(pid: str, m: dict, chains: dict, pinfo: dict) -> bool:
+    sk = m.get("skill_node") or pinfo.get(pid, {}).get("skill_node")
+    return bool(sk) and any(x is not m and x.get("actor") == "pupil" and x.get("correct") is True
+                            and (x.get("skill_node") or pinfo.get(p2, {}).get("skill_node")) == sk
+                            for p2, c in chains.items() for x in c.get("chain") or [])
+
+
+def apply_rulebook(res: dict, segments: list[dict]) -> dict:
+    """r10: the rules of the gap-model rulebook (40-processes/11-gap-model-rules/register.md in toptutor-main) that
+    the code decides after the model has observed:
+    - M6 improving (first star): after the last error on a gap's skill, a NEW problem on the same skill solved right
+      with no help, later in the lesson, the pupil working on their own.
+    - T1: at most one tutor maths error shown a lesson: one on the focus skill's problems, else the first sure one;
+      the rest kept, not shown.
+    - T3: the share of pupil errors where the tutor gave the answer, per lesson."""
+    chains = res.get("chains") or {}
+    pinfo = {p["id"]: p for p in (res.get("map") or {}).get("problems") or []}
+    moves = [(seg_, pid, m) for pid, c in chains.items() for m in c.get("chain") or [] for seg_ in [m.get("seg")] if isinstance(seg_, int)]
+    for g in (res.get("plan") or {}).get("gaps") or []:
+        sk = g["node"]
+        last = max([mm.get("seg") for mm in g.get("moments") or [] if isinstance(mm.get("seg"), int)] or [-1])
+        err_pids = {r.split("#")[0] for r in g.get("refs") or []}
+        star = next((m for seg_, pid, m in sorted(moves, key=lambda x: x[0]) if seg_ > last and pid not in err_pids
+                     and m.get("actor") == "pupil" and m.get("correct") is True and m.get("independent", True) is not False
+                     and (m.get("skill_node") or pinfo.get(pid, {}).get("skill_node")) == sk and not m.get("unclear")), None)
+        g["level"] = "improving" if star else "open"
+        g["rules"] = sorted(set(g.get("rules") or []) | {"M1", "M3" if g.get("role") == "focus" else "M1"} | ({"M6"} if star else set())
+                            | ({"M4"} if (g.get("episodes") or 0) >= 2 else set()))
+        if star:
+            g["star"] = {"seg": star["seg"], "t": _t(segments[star["seg"]].get("start", 0)), "quote": star.get("quote", "")}
+    focus = next((g for g in (res.get("plan") or {}).get("gaps") or [] if g.get("role") == "focus"), None)
+    focus_pids = {r.split("#")[0] for r in (focus or {}).get("refs") or []}
+    errs = [e for e in res.get("tutor_errors") or [] if e.get("show", True) and e.get("sure", True)]
+    pick = next((e for e in errs if e.get("problem") in focus_pids), errs[0] if errs else None)
+    for e in res.get("tutor_errors") or []:
+        e["shown"] = e is pick
+    pupil_errs = [m for _, _, m in moves if m.get("actor") == "pupil" and m.get("correct") in (False, "partial") and not m.get("unclear")]
+    answered = [m for m in pupil_errs if m.get("help") == "answer"]
+    res["tutor_stats"] = {"pupil_errors": len(pupil_errs), "tutor_gave_answer": len(answered),
+                          "gave_answer_share": round(len(answered) / len(pupil_errs), 2) if pupil_errs else None, "rule": "T3"}
+    return res
 
 
 def _readable(problem, answer) -> bool:
@@ -576,8 +623,8 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
     gaps = rank(synth, chains, segments, grade)
     written, d4 = await s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
     terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0)), problem=pid) for pid, c in chains.items() for e in c.get("tutor_errors") or []]
-    return {"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
+    return apply_rulebook({"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
             "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
                      "check": written["check"]},
             "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
-            "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}
+            "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}, segments)
