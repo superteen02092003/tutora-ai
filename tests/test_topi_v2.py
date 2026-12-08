@@ -210,10 +210,12 @@ def test_s3_counts_a_tutor_correction_that_names_the_pupil_error_r6():
 def test_r7_teaching_answers_do_not_count_and_one_episode_is_watch():
     ch = _chains()
     ch["P1-X2"]["chain"][0]["independent"] = False
+    PR = [PROBS[0], dict(PROBS[1], learnt="today")]
     ans = {"topi2_synth": {"misunderstandings": [
         {"what": "x", "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"], "progress_later": False}]}}
-    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))
+    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PR, ch))
     assert synth["misunderstandings"][0]["refs"] == ["P1-X1#0"]
+    assert asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))[0]["misunderstandings"][0]["refs"] == ["P1-X1#0", "P1-X2#0"]
     g = v2.rank(synth, ch, SEGS, 8)[0]
     assert (g["episodes"], g["role"]) == (1, "watch")
 

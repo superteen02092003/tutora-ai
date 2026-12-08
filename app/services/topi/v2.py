@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r7"
+VERSION = "topi-v2.0-r7b"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -105,7 +105,7 @@ Rules:
    - candidate_misconception: a wrong idea or procedure that is not one of the above.
 7. one_token: true if the error rests on a single word or number that could be misheard or misspoken.
 8. corrects: the pupil's words are often missing, unclear or put under the tutor's voice. When the tutor corrects the pupil or gives the answer BECAUSE the pupil got something wrong ("sai rồi", "chưa đúng", "phải là …", "em quên …", "điều kiện chung phải là …", "sao lại …"), keep that tutor move and write in "corrects" what the pupil got wrong, with its skill_node, even when the pupil's own wrong move is not in the transcript. Leave it "" when the tutor only explains, asks, or fixes their own slip.
-9. independent (pupil moves, and tutor moves with "corrects"): true only when the pupil works on their OWN: an attempt or answer on a task or step after it was explained. false when the pupil is answering the tutor's step-by-step questions WHILE the tutor is explaining or walking through a method ("cùng dấu thì …?", finishing the tutor's sentence, thinking aloud during the explanation). An error while being taught is not a gap.
+9. independent: default true. false ONLY when the tutor is explaining a method or idea that is NEW in this lesson and the pupil's move is part of that explanation (finishing the tutor's sentence, thinking aloud while the new rule is shown). Answering the tutor's question by applying something learnt before (a formula, a rule from an earlier lesson) is independent true, even when the tutor asks step by step.
 10. what_wrong / corrects: copy numbers and expressions exactly as said in the segment (do not replace a spoken number with the right one); a root covers only what is said under it (căn x cộng một = √x + 1)."""
 
 
@@ -242,7 +242,7 @@ Output ONE JSON object, no markdown:
  "slips": [{"what", "ref"}]}
 
 Rules:
-1. Only moves with "independent" true count (the pupil working alone, not answering while being taught). A misunderstanding is the SAME wrong idea coming back in SEPARATE attempts; cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
+1. Moves with "independent" false inside new teaching do not count. A misunderstanding is the SAME wrong idea coming back in SEPARATE attempts; cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
 1b. List EVERY distinct misunderstanding you can defend, each skill separately (for example: choosing the theorem, pairing segments, solving the proportion, the angle-bisector ratio, which side a midline halves), including those the pupil gets right later (progress_later true): they are kept to watch, not dropped.
 2. Only pupil moves with status candidate_misconception, and tutor corrections with "corrects", can make a misunderstanding. Moves marked slip, reactivation or learning_new go to "slips" or are left out; a reactivation is never a gap.
 2b. Name the wrong procedure ("procedure"); a misunderstanding needs a procedure that explains every move you cite.
@@ -286,9 +286,11 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
             if not by_tutor and (m["actor"] != "pupil" or m.get("unclear") or m.get("correct") not in (False, "partial") and m.get("move") != "silent"):
                 continue
             # r7: an error while the tutor is teaching is not a gap (Khanh, review of round 6, H9M 0:16:20 and 0:17:42).
-            if m.get("independent") is False:
-                continue
+            # r7b: Luna marked 23 of 23 error moves "not independent" on U4D; the label is trusted only where the
+            # problem is new teaching today, like the status check of round 5.
             p = pinfo.get(pid, {})
+            if m.get("independent") is False and (p.get("phase") == "teach" or p.get("learnt") == "today"):
+                continue
             if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
                 continue
             if m.get("status") in ("slip", "reactivation", "learning_new"):  # r4: never a gap
