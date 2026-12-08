@@ -176,10 +176,10 @@ def test_vote_keeps_majority_gaps_and_focus():
                 "tutor_errors": [], "report": {}, "tips": {}}
     out = v2.vote([r([("H5.02", "focus", "0:35:35"), ("N5.06", "next", "1:13:36")]), r([("H5.02", "focus", "0:35:40")]),
                    r([("H8.03", "focus", "0:50:00")])])
-    assert [(g["node"], g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("H5.02", "focus", 2)]
+    assert [(g["node"], g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("H5.02", "focus", 2), ("N5.06", "check", 1), ("H8.03", "check", 1)]
     # r7c: the same moment filed under two codes in two runs is one gap
     out = v2.vote([r([("N8.08", "focus", "0:02:15")]), r([("N9.15", "focus", "0:18:26")]), r([("N9.04", "next", "0:02:28")])])
-    assert [(g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("focus", 2)]
+    assert [(g["role"], g["votes"]) for g in out["plan"]["gaps"]][0] == ("focus", 2)
 
 
 def test_rank_shows_one_skill_once():
@@ -221,8 +221,21 @@ def test_r7_teaching_answers_do_not_count_and_one_episode_is_watch():
     assert synth["misunderstandings"][0]["refs"] == ["P1-X1#0"]
     assert asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))[0]["misunderstandings"][0]["refs"] == ["P1-X1#0", "P1-X2#0"]
     g = v2.rank(synth, ch, SEGS, 8)[0]
-    assert (g["episodes"], g["role"]) == (1, "watch")
+    assert (g["episodes"], g["role"]) == (1, "check")  # r8: one attempt is checked next lesson, not hidden
 
 
 def test_r7_clean_drops_foreign_script():
     assert v2.clean("chu vi ngoài בלבד là đúng") == "chu vi ngoài là đúng"
+
+
+def test_r8_one_attempt_is_a_check_and_the_vote_keeps_at_most_two():
+    synth = {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": False}]}
+    assert v2.rank(synth, _chains(), SEGS, 8)[0]["role"] == "check"
+
+    def r(gaps):
+        return {"plan": {"gaps": [{"node": n, "role": role, "moments": [{"t": t}]} for n, role, t in gaps], "watch": [], "check": []},
+                "tutor_errors": [], "report": {}, "tips": {}}
+    out = v2.vote([r([("H5.02", "focus", "0:35:35"), ("N5.06", "next", "1:13:36"), ("N4.03", "check", "0:45:05")]),
+                   r([("H5.02", "focus", "0:35:40")]), r([("H5.02", "focus", "0:35:40"), ("N3.05", "check", "1:38:00"), ("H3.01", "check", "0:10:00")])])
+    roles = [(g["node"], g["role"]) for g in out["plan"]["gaps"]]
+    assert roles[0] == ("H5.02", "focus") and len([x for x in roles if x[1] == "check"]) == 2

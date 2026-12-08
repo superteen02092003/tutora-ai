@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r7c"
+VERSION = "topi-v2.0-r8"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -313,6 +313,7 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
 
 
 EPISODE_S = 90
+MAX_CHECKS = 2  # r8: at most two "needs checking" items a lesson, or the tutor stops reading them
 
 
 _FOREIGN = re.compile(r"[\u0370-\u03FF\u0400-\u052F\u0590-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]+")
@@ -372,15 +373,21 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
     for i, r in enumerate(rows):
         r["rank"] = i + 1
         if r["confidence"] == "low":
-            r["role"] = "watch"
+            # r8: one wrong attempt is a gap to CHECK, not hidden (gap-model.md M1; Codex rubric "cần kiểm tra");
+            # got right later alone is "improving", kept to watch.
+            r["role"] = "watch" if r["progress_later"] else "check"
         elif not focus_taken and not r["far_below"]:
             r["role"], focus_taken = "focus", True
         else:
             r["role"] = "next"
     # r5: one skill is shown once; a watch row for a skill already shown as focus or next is dropped
     # (U29, round 5: H5.02 came back as both focus and watch).
-    shown = {r["node"] for r in rows if r["role"] != "watch"}
-    return [r for r in rows if r["role"] != "watch" or r["node"] not in shown]
+    shown = {r["node"] for r in rows if r["role"] not in ("watch", "check")}
+    rows = [r for r in rows if r["role"] not in ("watch", "check") or r["node"] not in shown]
+    checks = sorted((r for r in rows if r["role"] == "check"), key=lambda r: -len(r["moments"]))
+    for r in checks[MAX_CHECKS:]:
+        r["role"] = "watch"
+    return rows
 
 
 # ---------------------------------------------------------------- S4 writers
@@ -389,12 +396,12 @@ S4_SYSTEM = """You write, in Vietnamese, what a tutoring assistant app gives aft
 Output ONE JSON object:
 {"zalo": {"content": "", "homework": "", "notes": ""},
  "tips": {"did_well": {"text", "seg"}, "try_next": {"text", "seg"}, "talk_more": {"text", "seg"}},
- "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy"}]}
+ "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
 - zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words.
 - tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment: what the tutor did, and what to do instead (or keep doing). If a tutor maths error is given, try_next addresses it first.
-- check: exactly 2 NEW short problems for the focus misunderstanding, with answers, in SymPy syntax (* for times, ** for power). [] if there is no focus."""
+- check: exactly 2 NEW short problems for the focus misunderstanding, then exactly 1 for each "to_check" skill (seen once today: the tutor checks at the next lesson's opening whether it is a gap), with answers, in SymPy syntax (* for times, ** for power); each item also has "skill": the skill it checks. [] if there is no focus and nothing to check."""
 
 
 async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth: dict, chains: dict,
@@ -405,10 +412,11 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
             if m["actor"] == "tutor":
                 cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", "")})
     terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or [] if e.get("show", True)]
-    shown = [g for g in gaps if g["role"] != "watch"]
+    shown = [g for g in gaps if g["role"] not in ("watch", "check")]
     payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
                "focus": next(({"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "focus"), None),
                "other_gaps": [{"skill": g["title"], "mistake": g["mistake"]} for g in shown if g["role"] != "focus"],
+               "to_check": [{"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "check"],
                "habits": [h.get("what") for h in synth.get("habits") or []],
                "homework": [{"task": t.get("task"), "due": t.get("due")} for t in homework],
                "tutor_errors": [{"t": e["t"], "what": e.get("what"), "right": e.get("right")} for e in terr],
@@ -431,7 +439,7 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     zalo = {k: shorten(clean(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
     if not homework:
         zalo["homework"] = "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần."
-    check = [c for c in out.get("check") or [] if mathcheck.verify(c.get("problem"), c.get("answer"))][:2]
+    check = [c for c in out.get("check") or [] if mathcheck.verify(c.get("problem"), c.get("answer"))][:2 + MAX_CHECKS]
     return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
 
 
@@ -466,12 +474,25 @@ def vote(runs: list[dict], need: Optional[int] = None) -> dict:
                 clusters.append(hit)
             hit["t"] += tg
             hit["items"].append((k, g))
-    gaps = []
+    gaps, checks = [], []
     for c in clusters:
         rs = {k for k, _ in c["items"]}
-        if len(rs) < need or all(g["role"] == "watch" for _, g in c["items"]):
+        if all(g["role"] == "watch" for _, g in c["items"]):
             continue
-        node = Counter(g["node"] for _, g in c["items"]).most_common(1)[0][0]
+        # r8: the code is the one most runs gave; a tie goes to the skill of the problems the moments sit in
+        # (H9HG round 7c: one error coded N8.08 and N9.04).
+        votes_n = Counter(g["node"] for _, g in c["items"])
+        for k, g in c["items"]:
+            pinfo = {p["id"]: p.get("skill_node") for p in (runs[k].get("map") or {}).get("problems") or []}
+            for r in g.get("refs") or []:
+                if pinfo.get(r.split("#")[0]) == g["node"]:
+                    votes_n[g["node"]] += 0.5
+        node = votes_n.most_common(1)[0][0]
+        shown_runs = {k for k, g in c["items"] if g["role"] in ("focus", "next")}
+        if len(rs) < need or not shown_runs:
+            best = max((g for _, g in c["items"]), key=lambda g: len(g.get("moments") or []))
+            checks.append(dict(best, node=node, role="check", votes=len(rs)))
+            continue
         best = max((g for _, g in c["items"] if g["node"] == node), key=lambda g: len(g.get("moments") or []))
         gaps.append(dict(best, votes=len(rs), _focus=sum(1 for _, g in c["items"] if g["role"] == "focus"),
                          _moments=len({round(t) for t in c["t"]})))
@@ -480,6 +501,9 @@ def vote(runs: list[dict], need: Optional[int] = None) -> dict:
         g["role"] = "focus" if i == 0 and g["_focus"] else "next"
         g.pop("_focus"); g.pop("_moments")
     focus = gaps[0]["node"] if gaps and gaps[0]["role"] == "focus" else None
+    shown_nodes = {g["node"] for g in gaps}
+    checks = sorted((c for c in checks if c["node"] not in shown_nodes), key=lambda g: (-g["votes"], -len(g.get("moments") or [])))
+    gaps += checks[:MAX_CHECKS]
     errs = [[e for e in r.get("tutor_errors") or [] if e.get("show", True)] for r in runs]
     kept = []
     for e in (errs[0] if errs else []) + [e for es in errs[1:] for e in es]:
