@@ -7,6 +7,7 @@ trả lời đúng các prompt này) để so cùng một cấu trúc.
 """
 import asyncio
 import json
+import re
 from typing import Any, Awaitable, Callable, Optional
 
 from . import mathcheck, skill_map
@@ -15,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r6"
+VERSION = "topi-v2.0-r7"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -86,7 +87,7 @@ async def s1(llm: LLM, model: str, segments: list[dict], grade: Optional[int]) -
 S2_SYSTEM = """You follow ONE problem of a recorded 1:1 maths lesson in Vietnamese as a chain of moves (machine transcript: words may be misheard; [KHÔNG RÕ] = unclear). Segments are {i, t, sp: GS tutor | HS pupil | ?, x}.
 
 Output ONE JSON object, no markdown:
-{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\"", "status": "for a wrong or partial pupil move ONLY, one of: slip | reactivation | learning_new | candidate_misconception", "one_token": true|false, "corrects": "for a tutor correction or gives_answer ONLY: the pupil's error it corrects, plain Vietnamese, else \"\""}],
+{"chain": [{"seg": segment index i, "move": "attempt|answer|question|silent|hint|correction|gives_answer|explains|confirms|asks|sets_task", "correct": true|false|"partial"|null, "what_wrong": "if the pupil is wrong or partial: what exactly is wrong, plain Vietnamese, else \"\"", "skill_node": "node id of the skill THIS move uses or gets wrong, or \"\"", "status": "for a wrong or partial pupil move ONLY, one of: slip | reactivation | learning_new | candidate_misconception", "one_token": true|false, "corrects": "for a tutor correction or gives_answer ONLY: the pupil's error it corrects, plain Vietnamese, else \"\"", "independent": true|false}],
  "unclear": [segment indices where the pupil's words are too unclear to judge]}
 
 Cite moves by segment index only (no quotes): the words and the speaker are read from that segment. Pupil moves (attempt, answer, question, silent) must be on HS segments, tutor moves on GS segments.
@@ -103,7 +104,9 @@ Rules:
    - learning_new: the skill is being taught as new in this lesson and the pupil is still learning it.
    - candidate_misconception: a wrong idea or procedure that is not one of the above.
 7. one_token: true if the error rests on a single word or number that could be misheard or misspoken.
-8. corrects: the pupil's words are often missing, unclear or put under the tutor's voice. When the tutor corrects the pupil or gives the answer BECAUSE the pupil got something wrong ("sai rồi", "chưa đúng", "phải là …", "em quên …", "điều kiện chung phải là …", "sao lại …"), keep that tutor move and write in "corrects" what the pupil got wrong, with its skill_node, even when the pupil's own wrong move is not in the transcript. Leave it "" when the tutor only explains, asks, or fixes their own slip."""
+8. corrects: the pupil's words are often missing, unclear or put under the tutor's voice. When the tutor corrects the pupil or gives the answer BECAUSE the pupil got something wrong ("sai rồi", "chưa đúng", "phải là …", "em quên …", "điều kiện chung phải là …", "sao lại …"), keep that tutor move and write in "corrects" what the pupil got wrong, with its skill_node, even when the pupil's own wrong move is not in the transcript. Leave it "" when the tutor only explains, asks, or fixes their own slip.
+9. independent (pupil moves, and tutor moves with "corrects"): true only when the pupil works on their OWN: an attempt or answer on a task or step after it was explained. false when the pupil is answering the tutor's step-by-step questions WHILE the tutor is explaining or walking through a method ("cùng dấu thì …?", finishing the tutor's sentence, thinking aloud during the explanation). An error while being taught is not a gap.
+10. what_wrong / corrects: copy numbers and expressions exactly as said in the segment (do not replace a spoken number with the right one); a root covers only what is said under it (căn x cộng một = √x + 1)."""
 
 
 async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
@@ -239,7 +242,7 @@ Output ONE JSON object, no markdown:
  "slips": [{"what", "ref"}]}
 
 Rules:
-1. A misunderstanding is the SAME wrong idea coming back; cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
+1. Only moves with "independent" true count (the pupil working alone, not answering while being taught). A misunderstanding is the SAME wrong idea coming back in SEPARATE attempts; cite every move that shows it: the pupil's wrong or partial attempts, silence when asked, and the tutor's corrections whose "corrects" names the pupil's error (the transcript often misses the pupil's own words). Group across problems.
 1b. List EVERY distinct misunderstanding you can defend, each skill separately (for example: choosing the theorem, pairing segments, solving the proportion, the angle-bisector ratio, which side a midline halves), including those the pupil gets right later (progress_later true): they are kept to watch, not dropped.
 2. Only pupil moves with status candidate_misconception, and tutor corrections with "corrects", can make a misunderstanding. Moves marked slip, reactivation or learning_new go to "slips" or are left out; a reactivation is never a gap.
 2b. Name the wrong procedure ("procedure"); a misunderstanding needs a procedure that explains every move you cite.
@@ -257,7 +260,7 @@ def _s3_input(problems: list[dict], chains: dict) -> str:
                      "learnt": p.get("learnt"),
                      "moves": [{"ref": f"{p['id']}#{k}", "actor": m["actor"], "move": m["move"], "correct": m.get("correct"),
                                 "what_wrong": m.get("what_wrong", ""), "skill_node": m.get("skill_node", ""), "quote": m.get("quote", ""),
-                                "status": m.get("status", ""), "corrects": m.get("corrects", "")}
+                                "status": m.get("status", ""), "corrects": m.get("corrects", ""), "independent": m.get("independent", True)}
                                for k, m in enumerate(c.get("chain") or [])],
                      "tutor_errors": [e.get("what") for e in c.get("tutor_errors") or []]})
     return json.dumps(rows, ensure_ascii=False)
@@ -282,6 +285,9 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
             by_tutor = m["actor"] == "tutor" and m.get("move") in ("correction", "gives_answer") and bool((m.get("corrects") or "").strip())
             if not by_tutor and (m["actor"] != "pupil" or m.get("unclear") or m.get("correct") not in (False, "partial") and m.get("move") != "silent"):
                 continue
+            # r7: an error while the tutor is teaching is not a gap (Khanh, review of round 6, H9M 0:16:20 and 0:17:42).
+            if m.get("independent") is False:
+                continue
             p = pinfo.get(pid, {})
             if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
                 continue
@@ -302,6 +308,17 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
     habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
     slips = [s for s in out.get("slips") or [] if s.get("ref") in moves]
     return {"misunderstandings": kept, "habits": habits, "slips": slips}, dropped
+
+
+EPISODE_S = 90
+
+
+_FOREIGN = re.compile(r"[\u0370-\u03FF\u0400-\u052F\u0590-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]+")
+
+
+def clean(text: str) -> str:
+    """strip_ids, and drop any run of a non-Latin script (Hebrew, Cyrillic, CJK, Thai...) the model let slip."""
+    return " ".join(_FOREIGN.sub(" ", strip_ids(text)).split())
 
 
 def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) -> list[dict]:
@@ -325,7 +342,17 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
     for mu in merged.values():
         mu["refs"].sort(key=lambda r: moves[r]["seg"])
         n = len(mu["problems"])
-        conf = "high" if n >= 2 else ("medium" if not mu["progress_later"] and len(mu["refs"]) >= 2 else "low")
+        # r7: one wrong attempt with its corrections is ONE episode (Khanh, review of round 6: "hai mốc đều thuộc cùng
+        # một lần"). Moments in the same problem within EPISODE_S seconds are one episode; a gap needs two episodes.
+        eps, last = 0, {}
+        for r in mu["refs"]:
+            pid = r.split("#")[0]
+            t = segments[moves[r]["seg"]].get("start", 0)
+            if pid not in last or t - last[pid] > EPISODE_S:
+                eps += 1
+            last[pid] = t
+        mu["episodes"] = eps
+        conf = "low" if eps < 2 else ("high" if n >= 2 else ("medium" if not mu["progress_later"] else "low"))
         node = known[mu["skill_node"]]
         far = isinstance(grade, int) and isinstance(node.get("grade"), int) and node["grade"] <= grade - FAR_BELOW
         first = moves[mu["refs"][0]]
@@ -334,7 +361,7 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
                      "moments": [{"seg": moves[r]["seg"], "t": _t(segments[moves[r]["seg"]].get("start", 0)), "quote": moves[r].get("quote", ""),
                                   "by": moves[r]["actor"],
                                   "what_wrong": moves[r].get("what_wrong") or moves[r].get("corrects", "")} for r in mu["refs"]],
-                     "seg": first["seg"], "quote": first.get("quote", ""), "progress_later": mu["progress_later"]})
+                     "seg": first["seg"], "quote": first.get("quote", ""), "progress_later": mu["progress_later"], "episodes": mu["episodes"]})
     order = {"high": 0, "medium": 1, "low": 2}
     rows.sort(key=lambda r: (order[r["confidence"]], r["far_below"], -r["problems"], r["node"]))
     focus_taken = False
@@ -392,12 +419,12 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     for k in ("did_well", "try_next", "talk_more"):
         v = (out.get("tips") or {}).get(k) or {}
         if isinstance(v, dict) and v.get("text") and v.get("seg") in cand_segs:
-            tips[k] = {"text": strip_ids(v["text"]), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
+            tips[k] = {"text": clean(v["text"]), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
                        "t": cand_segs[v["seg"]]["t"]}
         elif v:
             dropped.append({"step": "S4", "label": f"tips.{k}", "reason": "seg_not_a_candidate_moment"})
     z = out.get("zalo") or {}
-    zalo = {k: shorten(strip_ids(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
+    zalo = {k: shorten(clean(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
     if not homework:
         zalo["homework"] = "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần."
     check = [c for c in out.get("check") or [] if mathcheck.verify(c.get("problem"), c.get("answer"))][:2]
