@@ -193,3 +193,15 @@ def test_rank_merges_one_skill_split_over_problems_into_one_high_gap():
     gaps = v2.rank(synth, _chains(), SEGS, 8)
     assert [(g["node"], g["confidence"], g["role"]) for g in gaps] == [("H8.03", "high", "focus")]
     assert [m["seg"] for m in gaps[0]["moments"]] == [1, 4]
+
+
+def test_s3_counts_a_tutor_correction_that_names_the_pupil_error_r6():
+    ch = _chains()
+    ch["P1-X1"]["chain"][1]["corrects"] = "ghép AM với AC thay vì AB"
+    ch["P1-X2"]["chain"].append({"seg": 5, "actor": "tutor", "move": "explains", "quote": "x", "corrects": "không tính"})
+    ans = {"topi2_synth": {"misunderstandings": [
+        {"what": "ghép sai cạnh", "skill_node": "H8.03", "refs": ["P1-X1#1", "P1-X2#2"], "progress_later": False}]}}
+    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))
+    assert synth["misunderstandings"][0]["refs"] == ["P1-X1#1"]  # an explanation is not a correction
+    g = v2.rank(synth, ch, SEGS, 8)[0]
+    assert g["moments"][0]["by"] == "tutor" and g["moments"][0]["what_wrong"] == "ghép AM với AC thay vì AB"
