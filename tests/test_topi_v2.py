@@ -221,6 +221,7 @@ def test_r7_teaching_answers_do_not_count_and_one_episode_is_watch():
     synth, _ = asyncio.run(v2.s3(fake(ans), "m", PR, ch))
     assert synth["misunderstandings"][0]["refs"] == ["P1-X1#0"]
     assert asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))[0]["misunderstandings"][0]["refs"] == ["P1-X1#0", "P1-X2#0"]
+    ch["P1-X1"]["chain"][0]["help"] = "hint"  # r10b: a check needs a hint or the answer (M1)
     g = v2.rank(synth, ch, SEGS, 8)[0]
     assert (g["episodes"], g["role"]) == (1, "check")  # r8: one attempt is checked next lesson, not hidden
 
@@ -231,7 +232,9 @@ def test_r7_clean_drops_foreign_script():
 
 def test_r8_one_attempt_is_a_check_and_the_vote_keeps_at_most_two():
     synth = {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": False}]}
-    assert v2.rank(synth, _chains(), SEGS, 8)[0]["role"] == "check"
+    c = _chains()
+    c["P1-X1"]["chain"][0]["help"] = "answer"  # r10b: a check needs a hint or the answer (M1)
+    assert v2.rank(synth, c, SEGS, 8)[0]["role"] == "check"
 
     def r(gaps):
         return {"plan": {"gaps": [{"node": n, "role": role, "moments": [{"t": t}]} for n, role, t in gaps], "watch": [], "check": []},
@@ -268,3 +271,25 @@ def test_r10_rulebook_m2_slip_m6_star_t1_one_tutor_error():
     assert g["level"] == "improving" and g["star"]["seg"] == 7 and "M6" in g["rules"]
     assert [e["shown"] for e in out["tutor_errors"]] == [False, True]  # T1: the one on the focus problem
     assert out["tutor_stats"]["gave_answer_share"] == 1.0
+
+
+def test_r10b_help_from_next_moves_check_needs_help_and_one_gap_per_code():
+    ch = {"P1": {"chain": [{"seg": 1, "actor": "pupil", "correct": False, "help": "none"},
+                           {"seg": 2, "actor": "tutor", "move": "asks"}, {"seg": 3, "actor": "tutor", "move": "hint"},
+                           {"seg": 4, "actor": "pupil", "correct": True},
+                           {"seg": 5, "actor": "pupil", "correct": False}, {"seg": 6, "actor": "pupil", "correct": True},
+                           {"seg": 7, "actor": "pupil", "correct": False, "help": "hint"}]}}
+    v2.derive_help(ch)
+    assert [m.get("help") for m in ch["P1"]["chain"] if m["actor"] == "pupil" and m["correct"] is False] == ["hint", "none", "hint"]
+    synth = {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": False}]}
+    c2 = _chains()
+    c2["P1-X1"]["chain"][0]["help"] = "none"
+    assert v2.rank(synth, c2, SEGS, 8)[0]["role"] == "watch"  # fixed alone: not a check (M1)
+    c2["P1-X1"]["chain"][0]["help"] = "answer"
+    assert v2.rank(synth, c2, SEGS, 8)[0]["role"] == "check"
+
+    def r(gaps):
+        return {"plan": {"gaps": [{"node": n, "role": role, "moments": [{"t": t}]} for n, role, t in gaps], "watch": [], "check": []},
+                "tutor_errors": [], "report": {}, "tips": {}}
+    out = v2.vote([r([("N9.04", "focus", "0:02:15"), ("N9.04", "next", "0:32:20")]), r([("N9.04", "focus", "0:02:20"), ("N9.04", "next", "0:32:22")]), r([])])
+    assert [g["node"] for g in out["plan"]["gaps"] if g["role"] != "check"] == ["N9.04"]

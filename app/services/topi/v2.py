@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r10"
+VERSION = "topi-v2.0-r10b"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -355,6 +355,39 @@ def _right_elsewhere(pid: str, m: dict, chains: dict, pinfo: dict) -> bool:
                             for p2, c in chains.items() for x in c.get("chain") or [])
 
 
+_HELP_RANK = {"none": 0, "pointed": 1, "hint": 2, "answer": 3}
+_HELP_OF_MOVE = {"asks": "pointed", "hint": "hint", "explains": "hint", "correction": "answer", "gives_answer": "answer"}
+
+
+def derive_help(chains: dict) -> list:
+    """r10b: the help an error needed is read from what happens next in its problem, in code: the pupil right again
+    before any tutor move = none; else the strongest tutor move before the pupil is right again (asks = pointed,
+    hint or explains = hint, correction or gives_answer = answer). Luna's own label matched the hand-checked error
+    table in 40% of errors and said "none" for 55 errors the tutor hinted or answered (round 10)."""
+    changed = []
+    for pid, c in chains.items():
+        ch = c.get("chain") or []
+        for k, m in enumerate(ch):
+            if m.get("actor") != "pupil" or m.get("correct") not in (False, "partial"):
+                continue
+            best = None
+            for x in ch[k + 1:]:
+                if x.get("actor") == "pupil":
+                    if x.get("correct") is True:
+                        best = best or "none"
+                        break
+                    continue
+                h = _HELP_OF_MOVE.get(x.get("move"))
+                if h and (best is None or _HELP_RANK[h] > _HELP_RANK[best]):
+                    best = h
+            if best is None:
+                continue  # nothing after it in the problem: keep the model's label
+            if best != m.get("help"):
+                changed.append({"step": "help", "label": f"{pid}@{m.get('seg')}", "reason": f"{m.get('help')}->{best}"})
+            m["help_model"], m["help"] = m.get("help"), best
+    return changed
+
+
 def apply_rulebook(res: dict, segments: list[dict]) -> dict:
     """r10: the rules of the gap-model rulebook (40-processes/11-gap-model-rules/register.md in toptutor-main) that
     the code decides after the model has observed:
@@ -451,7 +484,9 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
         if r["confidence"] == "low":
             # r8: one wrong attempt is a gap to CHECK, not hidden (gap-model.md M1; Codex rubric "cần kiểm tra");
             # got right later alone is "improving", kept to watch.
-            r["role"] = "watch" if r["progress_later"] else "check"
+            needed = any(moves[x].get("actor") == "tutor" or moves[x].get("help") in ("hint", "answer") for x in r["refs"])
+            # r10b, rulebook M1: only an error that needed a method hint or the answer opens a skill to check.
+            r["role"] = "check" if needed and not r["progress_later"] else "watch"
         elif not focus_taken and not r["far_below"]:
             r["role"], focus_taken = "focus", True
         else:
@@ -584,6 +619,16 @@ def vote(runs: list[dict], need: Optional[int] = None) -> dict:
         gaps.append(dict(best, votes=len(rs), _focus=sum(1 for _, g in c["items"] if g["role"] == "focus"),
                          _moments=len({round(t) for t in c["t"]})))
     gaps.sort(key=lambda g: (-g["_focus"], -g["votes"], -g["_moments"]))
+    # r10b: the same code twice (H9HG round 10: N9.04 as focus and as next) is one gap; keep the first, add moments
+    seen: dict = {}
+    for g in list(gaps):
+        if g["node"] in seen:
+            k0 = seen[g["node"]]
+            k0["moments"] = sorted(list(k0.get("moments") or []) + [m for m in g.get("moments") or [] if m not in (k0.get("moments") or [])],
+                                   key=lambda m: _secs(m.get("t")))
+            gaps.remove(g)
+        else:
+            seen[g["node"]] = g
     for i, g in enumerate(gaps):
         g["role"] = "focus" if i == 0 and g["_focus"] else "next"
         g.pop("_focus"); g.pop("_moments")
@@ -619,6 +664,7 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
     chains, d2 = await s2(llm, model, segments, grade, probs)
     d2 += await s2b(llm, model, segments, grade, probs, chains)
     d2 += verify_statuses(probs, chains)
+    d2 += derive_help(chains)
     synth, d3 = await s3(llm, model, probs, chains)
     gaps = rank(synth, chains, segments, grade)
     written, d4 = await s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
