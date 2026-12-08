@@ -142,3 +142,37 @@ def test_tutor_error_is_shown_only_when_sure_and_not_self_corrected():
     chains = {}
     asyncio.run(v2.s2b(fake(ans), "m", SEGS, 8, probs, chains))
     assert [e["show"] for e in chains["P1-X2"]["tutor_errors"]] == [True, False, False]
+
+
+# --- round 5: statuses checked against the lesson; voting over runs
+
+def _r5_chains(status, later_correct=False, phase="practise", learnt="unknown", learnt_seg=None):
+    probs = [{"id": "A", "phase": phase, "learnt": learnt, "learnt_seg": learnt_seg, "skill_node": "H5.02", "start_seg": 0, "end_seg": 6}]
+    chain = [{"seg": 1, "actor": "pupil", "move": "attempt", "correct": False, "skill_node": "H5.02", "status": status}]
+    if later_correct:
+        chain.append({"seg": 4, "actor": "pupil", "move": "attempt", "correct": True, "skill_node": "H5.02"})
+    return probs, {"A": {"chain": chain, "tutor_errors": []}}
+
+
+def test_learning_new_after_the_explanation_becomes_a_candidate():
+    probs, ch = _r5_chains("learning_new", learnt="today", learnt_seg=0)
+    v2.verify_statuses(probs, ch)
+    assert ch["A"]["chain"][0]["status"] == "candidate_misconception"
+    probs, ch = _r5_chains("learning_new", phase="teach")
+    v2.verify_statuses(probs, ch)
+    assert ch["A"]["chain"][0]["status"] == "learning_new"
+
+
+def test_slip_and_reactivation_need_a_correct_move_in_the_lesson():
+    probs, ch = _r5_chains("slip")
+    assert v2.verify_statuses(probs, ch) and ch["A"]["chain"][0]["status"] == "candidate_misconception"
+    probs, ch = _r5_chains("reactivation", later_correct=True)
+    assert v2.verify_statuses(probs, ch) == [] and ch["A"]["chain"][0]["status"] == "reactivation"
+
+
+def test_vote_keeps_majority_gaps_and_focus():
+    def r(gaps):
+        return {"plan": {"gaps": [{"node": n, "role": role, "moments": []} for n, role in gaps], "watch": [], "check": []},
+                "tutor_errors": [], "report": {}, "tips": {}}
+    out = v2.vote([r([("H5.02", "focus"), ("N5.06", "next")]), r([("H5.02", "focus")]), r([("H8.03", "focus")])])
+    assert [(g["node"], g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("H5.02", "focus", 2)]

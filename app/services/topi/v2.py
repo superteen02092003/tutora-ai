@@ -15,7 +15,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r4"
+VERSION = "topi-v2.0-r5"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -193,6 +193,42 @@ async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], 
     return dropped
 
 
+# ---------------------------------------------------------------- status check (r5)
+def verify_statuses(problems: list[dict], chains: dict) -> list:
+    """r5: the model PROPOSES a status for each wrong or partial pupil move; code keeps it only with evidence in
+    the lesson, else the move is a candidate misconception. Round 4 trusted the label and lost real gaps
+    (toptutor-main, convergence round 4: Luna labelled 27 of 45 errors learning_new on U4D).
+    - learning_new: only inside a teach phase, or before the tutor's first explanation of that skill today.
+    - slip: only if the pupil does the same skill right elsewhere in the lesson.
+    - reactivation: only if the pupil later does the same skill right, with no wrong move on it after that."""
+    pinfo = {p["id"]: p for p in problems}
+    order = sorted((m["seg"], pid, k) for pid, c in chains.items() for k, m in enumerate(c.get("chain") or []))
+    def skill(pid, m):
+        return m.get("skill_node") or pinfo.get(pid, {}).get("skill_node") or ""
+    pupil = [(seg, pid, chains[pid]["chain"][k]) for seg, pid, k in order if chains[pid]["chain"][k]["actor"] == "pupil"]
+    changed = []
+    for seg, pid, m in pupil:
+        st = m.get("status")
+        if m.get("correct") not in (False, "partial") or st not in ("slip", "reactivation", "learning_new"):
+            continue
+        sk, p = skill(pid, m), pinfo.get(pid, {})
+        same = [(s2, x) for s2, pid2, x in pupil if skill(pid2, x) == sk and sk and not x.get("unclear")]
+        ok = False
+        if st == "learning_new":
+            ls = p.get("learnt_seg")
+            ok = p.get("phase") == "teach" or (p.get("learnt") == "today" and isinstance(ls, int) and seg < ls)
+        elif st == "slip":
+            ok = any(x is not m and x.get("correct") is True for _, x in same)
+        elif st == "reactivation":
+            later_right = [s2 for s2, x in same if s2 > seg and x.get("correct") is True]
+            ok = bool(later_right) and not any(s2 > min(later_right) and x.get("correct") in (False, "partial") for s2, x in same)
+        m["status_proposed"] = st
+        if not ok:
+            m["status"] = "candidate_misconception"
+            changed.append({"step": "status", "label": f"{pid}@{seg}", "reason": f"{st}_without_evidence"})
+    return changed
+
+
 # ---------------------------------------------------------------- S3 synthesis
 S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
 
@@ -219,7 +255,8 @@ def _s3_input(problems: list[dict], chains: dict) -> str:
         rows.append({"problem": p["id"], "topic": p.get("topic"), "phase": p.get("phase"), "skill_node": p.get("skill_node"),
                      "learnt": p.get("learnt"),
                      "moves": [{"ref": f"{p['id']}#{k}", "actor": m["actor"], "move": m["move"], "correct": m.get("correct"),
-                                "what_wrong": m.get("what_wrong", ""), "skill_node": m.get("skill_node", ""), "quote": m.get("quote", "")}
+                                "what_wrong": m.get("what_wrong", ""), "skill_node": m.get("skill_node", ""), "quote": m.get("quote", ""),
+                                "status": m.get("status", "")}
                                for k, m in enumerate(c.get("chain") or [])],
                      "tutor_errors": [e.get("what") for e in c.get("tutor_errors") or []]})
     return json.dumps(rows, ensure_ascii=False)
@@ -344,11 +381,54 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
 
 
+def vote(runs: list[dict], need: Optional[int] = None) -> dict:
+    """r5: keep a gap (by skill code) shown in at least `need` of the runs (default: a majority), with the role it
+    has most often and the run that cites it with the most moments; the focus is the most frequent focus. A tutor
+    error is kept if a sure, shown error is reported at about the same moment (±20 s) in a majority. The written
+    parts come from the run whose focus matches the vote. One Luna run gave a different gap list about half the
+    time (toptutor-main, vote-of-three run, 2026-12-08)."""
+    from collections import Counter
+    n = len(runs)
+    need = need or (n // 2 + 1)
+    shown = [{g["node"]: g for g in r["plan"]["gaps"]} for r in runs]
+    count = Counter(k for s_ in shown for k in s_)
+    focus_votes = Counter(g["node"] for s_ in shown for g in s_.values() if g["role"] == "focus")
+    focus = focus_votes.most_common(1)[0][0] if focus_votes and focus_votes.most_common(1)[0][1] >= need else None
+    gaps = []
+    for node, c in count.items():
+        if c < need:
+            continue
+        best = max((s_[node] for s_ in shown if node in s_), key=lambda g: len(g.get("moments") or []))
+        gaps.append(dict(best, role="focus" if node == focus else "next", votes=c))
+    gaps.sort(key=lambda g: (g["role"] != "focus", -g["votes"], g["node"]))
+    errs = [[e for e in r.get("tutor_errors") or [] if e.get("show", True)] for r in runs]
+    kept = []
+    for e in (errs[0] if errs else []) + [e for es in errs[1:] for e in es]:
+        t = e.get("seg")
+        votes = sum(1 for es in errs if any(abs((x.get("_t") or 0) - (e.get("_t") or 0)) <= 20 for x in es))
+        if votes >= need and not any(abs((k.get("_t") or 0) - (e.get("_t") or 0)) <= 20 for k in kept):
+            kept.append(dict(e, votes=votes))
+    base = next((r for r in runs if any(g["role"] == "focus" and g["node"] == focus for g in r["plan"]["gaps"])), runs[0])
+    return dict(base, plan=dict(base["plan"], gaps=gaps), tutor_errors=kept, votes={"runs": n, "need": need})
+
+
+async def run_voted(client, segments: list[dict], grade: Optional[int], *, model: str, n: int = 3,
+                    llm: LLM = generate_json) -> dict:
+    runs = list(await asyncio.gather(*(run(client, segments, grade, model=model, llm=llm) for _ in range(n))))
+    for r in runs:
+        for e in r.get("tutor_errors") or []:
+            e["_t"] = segments[e["seg"]].get("start", 0) if isinstance(e.get("seg"), int) and e["seg"] < len(segments) else 0
+    out = vote(runs)
+    out["runs"] = runs
+    return out
+
+
 async def run(client, segments: list[dict], grade: Optional[int], *, model: str, llm: LLM = generate_json) -> dict:
     lesson_map, d1 = await s1(llm, model, segments, grade)
     probs = [p for p in lesson_map["problems"] if p.get("phase") != "off_topic"]
     chains, d2 = await s2(llm, model, segments, grade, probs)
     d2 += await s2b(llm, model, segments, grade, probs, chains)
+    d2 += verify_statuses(probs, chains)
     synth, d3 = await s3(llm, model, probs, chains)
     gaps = rank(synth, chains, segments, grade)
     written, d4 = await s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
