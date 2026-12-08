@@ -172,10 +172,14 @@ def test_slip_and_reactivation_need_a_correct_move_in_the_lesson():
 
 def test_vote_keeps_majority_gaps_and_focus():
     def r(gaps):
-        return {"plan": {"gaps": [{"node": n, "role": role, "moments": []} for n, role in gaps], "watch": [], "check": []},
+        return {"plan": {"gaps": [{"node": n, "role": role, "moments": [{"t": t}]} for n, role, t in gaps], "watch": [], "check": []},
                 "tutor_errors": [], "report": {}, "tips": {}}
-    out = v2.vote([r([("H5.02", "focus"), ("N5.06", "next")]), r([("H5.02", "focus")]), r([("H8.03", "focus")])])
+    out = v2.vote([r([("H5.02", "focus", "0:35:35"), ("N5.06", "next", "1:13:36")]), r([("H5.02", "focus", "0:35:40")]),
+                   r([("H8.03", "focus", "0:50:00")])])
     assert [(g["node"], g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("H5.02", "focus", 2)]
+    # r7c: the same moment filed under two codes in two runs is one gap
+    out = v2.vote([r([("N8.08", "focus", "0:02:15")]), r([("N9.15", "focus", "0:18:26")]), r([("N9.04", "next", "0:02:28")])])
+    assert [(g["role"], g["votes"]) for g in out["plan"]["gaps"]] == [("focus", 2)]
 
 
 def test_rank_shows_one_skill_once():

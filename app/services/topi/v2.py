@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r7b"
+VERSION = "topi-v2.0-r7c"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -346,13 +346,15 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
         n = len(mu["problems"])
         # r7: one wrong attempt with its corrections is ONE episode (Khanh, review of round 6: "hai mốc đều thuộc cùng
         # một lần"). Moments in the same problem within EPISODE_S seconds are one episode; a gap needs two episodes.
-        eps, last = 0, {}
+        # r7c: measured from the START of the episode, not chained move to move: a pupil failing the same step
+        # again ten minutes later in one long problem is a new attempt (H9HG, round 7b, N9.15 lost as "one episode").
+        eps, start = 0, {}
         for r in mu["refs"]:
             pid = r.split("#")[0]
             t = segments[moves[r]["seg"]].get("start", 0)
-            if pid not in last or t - last[pid] > EPISODE_S:
+            if pid not in start or t - start[pid] > EPISODE_S:
                 eps += 1
-            last[pid] = t
+                start[pid] = t
         mu["episodes"] = eps
         conf = "low" if eps < 2 else ("high" if n >= 2 else ("medium" if not mu["progress_later"] else "low"))
         node = known[mu["skill_node"]]
@@ -433,26 +435,51 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
 
 
+def _secs(t) -> float:
+    try:
+        h, m, x = (int(v) for v in str(t).split(":"))
+        return h * 3600 + m * 60 + x
+    except Exception:  # noqa: BLE001
+        return -1e9
+
+
 def vote(runs: list[dict], need: Optional[int] = None) -> dict:
-    """r5: keep a gap (by skill code) shown in at least `need` of the runs (default: a majority), with the role it
-    has most often and the run that cites it with the most moments; the focus is the most frequent focus. A tutor
-    error is kept if a sure, shown error is reported at about the same moment (±20 s) in a majority. The written
-    parts come from the run whose focus matches the vote. One Luna run gave a different gap list about half the
-    time (toptutor-main, vote-of-three run, 2026-12-08)."""
+    """r7c: keep a gap shown in at least `need` of the runs (default: a majority). Gaps of different runs are the SAME
+    gap when they cite a moment within ±20 s of each other, whatever skill code each run gave it: Luna filed the same
+    error under N8.08 in one run and N9.04 in another (H9HG, round 7b), so a vote by code found no majority. A cluster
+    is shown if it is in `need` runs and shown (not watch) in at least one; its code is the most frequent; the focus
+    is the cluster with most focus votes, then most runs, then most moments. A tutor error is kept if a sure, shown
+    error is reported at about the same moment (±20 s) in a majority."""
     from collections import Counter
     n = len(runs)
     need = need or (n // 2 + 1)
-    shown = [{g["node"]: g for g in r["plan"]["gaps"]} for r in runs]
-    count = Counter(k for s_ in shown for k in s_)
-    focus_votes = Counter(g["node"] for s_ in shown for g in s_.values() if g["role"] == "focus")
-    focus = focus_votes.most_common(1)[0][0] if focus_votes and focus_votes.most_common(1)[0][1] >= need else None
+
+    def ts(g):
+        return [m.get("t_s") if m.get("t_s") is not None else _secs(m.get("t")) for m in g.get("moments") or []]
+    clusters: list[dict] = []
+    for k, r in enumerate(runs):
+        for g in list(r["plan"]["gaps"]) + list(r["plan"].get("watch") or []):
+            tg = ts(g)
+            hit = next((c for c in clusters if any(abs(a - b) <= 20 for a in tg for b in c["t"])), None)
+            if hit is None:
+                hit = {"t": [], "items": []}
+                clusters.append(hit)
+            hit["t"] += tg
+            hit["items"].append((k, g))
     gaps = []
-    for node, c in count.items():
-        if c < need:
+    for c in clusters:
+        rs = {k for k, _ in c["items"]}
+        if len(rs) < need or all(g["role"] == "watch" for _, g in c["items"]):
             continue
-        best = max((s_[node] for s_ in shown if node in s_), key=lambda g: len(g.get("moments") or []))
-        gaps.append(dict(best, role="focus" if node == focus else "next", votes=c))
-    gaps.sort(key=lambda g: (g["role"] != "focus", -g["votes"], g["node"]))
+        node = Counter(g["node"] for _, g in c["items"]).most_common(1)[0][0]
+        best = max((g for _, g in c["items"] if g["node"] == node), key=lambda g: len(g.get("moments") or []))
+        gaps.append(dict(best, votes=len(rs), _focus=sum(1 for _, g in c["items"] if g["role"] == "focus"),
+                         _moments=len({round(t) for t in c["t"]})))
+    gaps.sort(key=lambda g: (-g["_focus"], -g["votes"], -g["_moments"]))
+    for i, g in enumerate(gaps):
+        g["role"] = "focus" if i == 0 and g["_focus"] else "next"
+        g.pop("_focus"); g.pop("_moments")
+    focus = gaps[0]["node"] if gaps and gaps[0]["role"] == "focus" else None
     errs = [[e for e in r.get("tutor_errors") or [] if e.get("show", True)] for r in runs]
     kept = []
     for e in (errs[0] if errs else []) + [e for es in errs[1:] for e in es]:
