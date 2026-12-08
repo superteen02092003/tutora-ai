@@ -184,3 +184,12 @@ def test_rank_shows_one_skill_once():
         {"what": "b", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": True}]}
     gaps = v2.rank(synth, _chains(), SEGS, 8)
     assert [(g["node"], g["role"]) for g in gaps] == [("H8.03", "focus")]
+
+
+def test_rank_merges_one_skill_split_over_problems_into_one_high_gap():
+    synth = {"misunderstandings": [
+        {"what": "a", "skill_node": "H8.03", "problems": ["P1-X2"], "refs": ["P1-X2#0"], "progress_later": True},
+        {"what": "b", "skill_node": "H8.03", "problems": ["P1-X1"], "refs": ["P1-X1#0"], "progress_later": False}]}
+    gaps = v2.rank(synth, _chains(), SEGS, 8)
+    assert [(g["node"], g["confidence"], g["role"]) for g in gaps] == [("H8.03", "high", "focus")]
+    assert [m["seg"] for m in gaps[0]["moments"]] == [1, 4]

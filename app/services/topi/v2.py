@@ -304,7 +304,20 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
     known = skill_map.by_id()
     moves = {f"{pid}#{k}": m for pid, c in chains.items() for k, m in enumerate(c.get("chain") or [])}
     rows = []
+    # r5: one skill is one gap. The model may split a skill into several misunderstandings (Luna, U4D round 5:
+    # H8.03 three times in one run), which broke the vote and hid two-problem evidence; merge them first.
+    merged: dict = {}
     for mu in synth["misunderstandings"]:
+        k = mu["skill_node"]
+        if k not in merged:
+            merged[k] = dict(mu, problems=list(mu["problems"]), refs=list(mu["refs"]))
+            continue
+        m0 = merged[k]
+        m0["problems"] += [p for p in mu["problems"] if p not in m0["problems"]]
+        m0["refs"] += [r for r in mu["refs"] if r not in m0["refs"]]
+        m0["progress_later"] = bool(m0.get("progress_later")) and bool(mu.get("progress_later"))
+    for mu in merged.values():
+        mu["refs"].sort(key=lambda r: moves[r]["seg"])
         n = len(mu["problems"])
         conf = "high" if n >= 2 else ("medium" if not mu["progress_later"] and len(mu["refs"]) >= 2 else "low")
         node = known[mu["skill_node"]]
