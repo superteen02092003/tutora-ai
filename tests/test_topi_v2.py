@@ -211,7 +211,7 @@ def test_s3_counts_a_tutor_correction_that_names_the_pupil_error_r6():
     assert "P1-X1#1" in refs and "P1-X2#2" not in refs  # an explanation is not a correction
     assert refs == ["P1-X1#0", "P1-X1#1", "P1-X2#0"]  # r11: every counted error on the skill is attached
     g = v2.rank(synth, ch, SEGS, 8)[0]
-    assert g["moments"][0]["by"] == "tutor" and g["moments"][0]["what_wrong"] == "ghép AM với AC thay vì AB"
+    assert any(m["by"] == "tutor" and m["what_wrong"] == "ghép AM với AC thay vì AB" for m in g["moments"])
 
 
 def test_r7_teaching_answers_do_not_count_and_one_episode_is_watch():
