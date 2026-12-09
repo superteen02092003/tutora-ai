@@ -207,7 +207,9 @@ def test_s3_counts_a_tutor_correction_that_names_the_pupil_error_r6():
     ans = {"topi2_synth": {"misunderstandings": [
         {"what": "ghép sai cạnh", "skill_node": "H8.03", "refs": ["P1-X1#1", "P1-X2#2"], "progress_later": False}]}}
     synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))
-    assert synth["misunderstandings"][0]["refs"] == ["P1-X1#1"]  # an explanation is not a correction
+    refs = synth["misunderstandings"][0]["refs"]
+    assert "P1-X1#1" in refs and "P1-X2#2" not in refs  # an explanation is not a correction
+    assert refs == ["P1-X1#0", "P1-X1#1", "P1-X2#0"]  # r11: every counted error on the skill is attached
     g = v2.rank(synth, ch, SEGS, 8)[0]
     assert g["moments"][0]["by"] == "tutor" and g["moments"][0]["what_wrong"] == "ghép AM với AC thay vì AB"
 
@@ -293,3 +295,12 @@ def test_r10b_help_from_next_moves_check_needs_help_and_one_gap_per_code():
                 "tutor_errors": [], "report": {}, "tips": {}}
     out = v2.vote([r([("N9.04", "focus", "0:02:15"), ("N9.04", "next", "0:32:20")]), r([("N9.04", "focus", "0:02:20"), ("N9.04", "next", "0:32:22")]), r([])])
     assert [g["node"] for g in out["plan"]["gaps"] if g["role"] != "check"] == ["N9.04"]
+
+
+def test_r11_code_attaches_every_error_and_adds_an_unnamed_skill():
+    ch = _chains()
+    ans = {"topi2_synth": {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "refs": ["P1-X1#0"]}]}}
+    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, ch))
+    assert synth["misunderstandings"][0]["refs"] == ["P1-X1#0", "P1-X2#0"]
+    synth, _ = asyncio.run(v2.s3(fake({"topi2_synth": {"misunderstandings": []}}), "m", PROBS, ch))
+    assert [(m["skill_node"], m["source"]) for m in synth["misunderstandings"]] == [("H8.03", "code")]

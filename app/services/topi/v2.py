@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r10b"
+VERSION = "topi-v2.0-r11"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -295,31 +295,43 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
     pinfo = {p["id"]: p for p in problems}
     known = skill_map.by_id()
     dropped, kept = [], []
+
+    def counts(r: str) -> bool:
+        """Is move r evidence of a pupil gap? (rules of rounds 4-10; rulebook M2, M5)"""
+        pid, m = moves.get(r, (None, None))
+        if not m:
+            return False
+        # r6: a tutor correction that names the pupil's error is evidence of it (round 5, H9M).
+        by_tutor = m["actor"] == "tutor" and m.get("move") in ("correction", "gives_answer") and bool((m.get("corrects") or "").strip())
+        if not by_tutor and (m["actor"] != "pupil" or m.get("unclear") or m.get("correct") not in (False, "partial") and m.get("move") != "silent"):
+            return False
+        p = pinfo.get(pid, {})
+        # r7/r7b: an error while the skill is first taught is not a gap; the label is trusted only inside new teaching.
+        if m.get("independent") is False and (p.get("phase") == "teach" or p.get("learnt") == "today"):
+            return False
+        if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
+            return False
+        if m.get("status") in ("slip", "reactivation", "learning_new"):  # r4: never a gap
+            return False
+        # r10, rulebook M2: fixed alone or once pointed at, on a skill done right elsewhere today: a slip.
+        if m.get("help") in ("none", "pointed") and _right_elsewhere(pid, m, chains, pinfo):
+            return False
+        return True
+
+    def skill_of(r: str) -> str:
+        pid, m = moves[r]
+        return m.get("skill_node") or pinfo.get(pid, {}).get("skill_node") or ""
+
+    def seg_of(r: str) -> int:
+        return moves[r][1].get("seg") if isinstance(moves[r][1].get("seg"), int) else 10 ** 9
+    evidence = sorted((r for r in moves if counts(r)), key=seg_of)
     for j, mu in enumerate(out.get("misunderstandings") or []):
-        refs = []
-        for r in mu.get("refs") or []:
-            pid, m = moves.get(r, (None, None))
-            if not m:
-                continue
-            # r6: a tutor correction that names the pupil's error is evidence of it (convergence round 5, H9M: the
-            # pupil speaks in 20% of segments and most errors show only in the tutor's correction).
-            by_tutor = m["actor"] == "tutor" and m.get("move") in ("correction", "gives_answer") and bool((m.get("corrects") or "").strip())
-            if not by_tutor and (m["actor"] != "pupil" or m.get("unclear") or m.get("correct") not in (False, "partial") and m.get("move") != "silent"):
-                continue
-            # r7: an error while the tutor is teaching is not a gap (Khanh, review of round 6, H9M 0:16:20 and 0:17:42).
-            # r7b: Luna marked 23 of 23 error moves "not independent" on U4D; the label is trusted only where the
-            # problem is new teaching today, like the status check of round 5.
-            p = pinfo.get(pid, {})
-            if m.get("independent") is False and (p.get("phase") == "teach" or p.get("learnt") == "today"):
-                continue
-            if p.get("phase") == "teach" and p.get("learnt") == "today":  # meeting it now: not yet a gap
-                continue
-            if m.get("status") in ("slip", "reactivation", "learning_new"):  # r4: never a gap
-                continue
-            # r10, rulebook M2: fixed alone or once pointed at, on a skill done right elsewhere today: a slip.
-            if m.get("help") in ("none", "pointed") and _right_elsewhere(pid, m, chains, pinfo):
-                continue
-            refs.append(r)
+        refs = [r for r in mu.get("refs") or [] if counts(r)]
+        # r11, rulebook M3: code counts the errors. Every error the chains found on the named skill is attached,
+        # not only those the model cited (pupil 75362895 lesson 7: 5-7 N10.02 errors found, one cited, so no gap).
+        sk = mu.get("skill_node")
+        refs += [r for r in evidence if r not in refs and sk and skill_of(r) == sk]
+        refs.sort(key=seg_of)
         # r4: a move resting on one word or number counts only with another, not one-token, move beside it.
         if refs and all(moves[r][1].get("one_token") and moves[r][1]["actor"] == "pupil" for r in refs):
             refs = []
@@ -331,6 +343,20 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[
                      "skill_node": mu["skill_node"], "refs": refs,
                      "problems": sorted({moves[r][0] for r in refs}), "progress_later": bool(mu.get("progress_later")) and bool(prog),
                      "progress_ref": prog})
+    # r11, rulebook M3/M4: a skill with counted errors in 2+ problems that the model did not name is added by code,
+    # described by its first error (lesson 7: the synthesis named nothing in one run of three).
+    named = {k["skill_node"] for k in kept}
+    by_skill: dict = {}
+    for r in evidence:
+        sk = skill_of(r)
+        if sk and sk in known and sk not in named:
+            by_skill.setdefault(sk, []).append(r)
+    for sk, refs in by_skill.items():
+        if len({moves[r][0] for r in refs}) >= 2 and not all(moves[r][1].get("one_token") for r in refs):
+            first = moves[refs[0]][1]
+            kept.append({"what": first.get("what_wrong") or first.get("corrects") or "", "why": "counted by code (M3)", "procedure": "",
+                         "skill_node": sk, "refs": refs, "problems": sorted({moves[r][0] for r in refs}),
+                         "progress_later": False, "progress_ref": "", "source": "code"})
     habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
     slips = [s for s in out.get("slips") or [] if s.get("ref") in moves]
     return {"misunderstandings": kept, "habits": habits, "slips": slips}, dropped
