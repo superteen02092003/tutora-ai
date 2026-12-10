@@ -5,9 +5,12 @@ from app.services.topi import v2_lean
 from test_topi_v2 import SEGS, fake
 
 
-def test_windows_group_up_to_five_problems():
+def test_windows_group_up_to_the_window_size(monkeypatch):
     probs = [{"id": f"X{i}", "start_seg": i * 10, "end_seg": i * 10 + 5} for i in range(12)]
+    monkeypatch.setattr(v2_lean, "WINDOW_PROBLEMS", 5)
     assert [len(w) for w in v2_lean.windows(probs, 500)] == [5, 5, 2]
+    monkeypatch.setattr(v2_lean, "WINDOW_PROBLEMS", 1)  # r12b default: one call a problem
+    assert len(v2_lean.windows(probs, 500)) == 12
 
 
 def test_s2_lean_checks_each_problem_like_v2():
