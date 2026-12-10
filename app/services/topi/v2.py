@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r11"
+VERSION = "topi-v2.0-r11b"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -123,7 +123,9 @@ async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], p
             b = a + 400
         async with sem:
             out = await llm(None, model=model, feature="topi2_chain", system=S2_SYSTEM, temperature=0.1,
-                            prompt=f"Lớp: {grade}\n\nBài: {p.get('topic')} (giai đoạn {p.get('phase')})\n\nNút kỹ năng:\n{nodes}\n\nĐoạn:\n{_segs(segments, a, b)}")
+                            # r11b: the fixed skill list first, the per-problem part after it, so OpenAI's prompt cache reuses the
+                            # prefix across a lesson's problems (0 cached tokens of ~340k when the topic came first).
+                            prompt=f"Nút kỹ năng:\n{nodes}\n\nLớp: {grade}\n\nBài: {p.get('topic')} (giai đoạn {p.get('phase')})\n\nĐoạn:\n{_segs(segments, a, b)}")
         out = out if isinstance(out, dict) else {}
         lo, hi = a, b - 1
         chain = []
