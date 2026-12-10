@@ -304,3 +304,16 @@ def test_r11_code_attaches_every_error_and_adds_an_unnamed_skill():
     assert synth["misunderstandings"][0]["refs"] == ["P1-X1#0", "P1-X2#0"]
     synth, _ = asyncio.run(v2.s3(fake({"topi2_synth": {"misunderstandings": []}}), "m", PROBS, ch))
     assert [(m["skill_node"], m["source"]) for m in synth["misunderstandings"]] == [("H8.03", "code")]
+
+
+def test_derive_help_drops_a_pupil_error_logged_twice_at_one_segment():
+    from app.services.topi import v2
+    chains = {"X1": {"chain": [
+        {"seg": 3, "actor": "pupil", "move": "answer", "correct": False},
+        {"seg": 3, "actor": "pupil", "move": "answer", "correct": False},
+        {"seg": 4, "actor": "tutor", "move": "hint"},
+        {"seg": 5, "actor": "pupil", "move": "answer", "correct": True}]}}
+    changed = v2.derive_help(chains)
+    assert len(chains["X1"]["chain"]) == 3
+    assert chains["X1"]["chain"][0]["help"] == "hint"
+    assert any(c["step"] == "dedup" for c in changed)

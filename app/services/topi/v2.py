@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r11b"
+VERSION = "topi-v2.0-r12c"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -94,6 +94,13 @@ Cite moves by segment index only (no quotes): the words and the speaker are read
 
 Rules:
 1. Keep the pupil's every attempt or answer on the task, and the tutor's reaction to it. Skip chit-chat.
+1b. After a wrong or partial pupil move, log EVERY tutor move until the pupil is right again, each with the label for what it does (r12c, Opus comparison):
+   - asks: only says it is wrong or asks to check, with no maths content ("sai rồi", "em xem lại đi", "chắc chưa?").
+   - hint: names a rule, a step, a sign or a formula, but leaves the step to the pupil ("nhớ điều kiện mẫu khác 0", "xét dấu chỗ này").
+   - explains: explains why or how, at length, without stating the pupil's step.
+   - correction: says what the right step is ("phải là ngoặc tròn", "x bằng 2 chứ không phải 14").
+   - gives_answer: states the answer of the step or the task.
+   - confirms: ONLY a bare "đúng rồi" ("right") with no content; a tutor move with maths content is never "confirms".
 2. "correct" is for pupil moves only: judge the maths yourself; a pupil repeating the tutor's words is not an attempt.
 3. A wrong step the pupil copies from the tutor is not the pupil's error.
 4. Never judge a pupil move only from a [KHÔNG RÕ] line: put its index in "unclear" and set correct null.
@@ -416,7 +423,15 @@ def derive_help(chains: dict) -> list:
     table in 40% of errors and said "none" for 55 errors the tutor hinted or answered (round 10)."""
     changed = []
     for pid, c in chains.items():
-        ch = c.get("chain") or []
+        seen, ch = set(), []
+        for m in c.get("chain") or []:  # r12c: the same pupil error logged twice at one segment counts once
+            key = (m.get("seg"), m.get("actor")) if m.get("actor") == "pupil" and m.get("correct") in (False, "partial") else None
+            if key and key in seen:
+                changed.append({"step": "dedup", "label": f"{pid}@{m.get('seg')}", "reason": "same pupil error twice"})
+                continue
+            seen.add(key)
+            ch.append(m)
+        c["chain"] = ch
         for k, m in enumerate(ch):
             if m.get("actor") != "pupil" or m.get("correct") not in (False, "partial"):
                 continue
