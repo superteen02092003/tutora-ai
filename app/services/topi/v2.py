@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r12c"
+VERSION = "topi-v2.0-r12d"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -413,7 +413,9 @@ def _right_elsewhere(pid: str, m: dict, chains: dict, pinfo: dict) -> bool:
 
 
 _HELP_RANK = {"none": 0, "pointed": 1, "hint": 2, "answer": 3}
-_HELP_OF_MOVE = {"asks": "pointed", "hint": "hint", "explains": "hint", "correction": "answer", "gives_answer": "answer"}
+# r12d: a follow-up question the tutor sets after the error, before the pupil is right again, leads the pupil at least
+# as much as "check again" (Luna labelled 231 tutor moves sets_task against Opus's 125 on lessons 4-8 of pupil 75362895).
+_HELP_OF_MOVE = {"asks": "pointed", "sets_task": "pointed", "hint": "hint", "explains": "hint", "correction": "answer", "gives_answer": "answer"}
 
 
 def derive_help(chains: dict) -> list:
