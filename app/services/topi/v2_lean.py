@@ -1,0 +1,110 @@
+"""Topi v2 lean (round 12): the same analysis and the same code checks as v2, with fewer and smaller Luna calls.
+
+Measured on U29 (toptutor-main, 2026-12-10): v2 made 68 calls and spent USD 0.076 a run, 61% of it in S2 (one call
+per problem). Every S1 and S2 call carried the full skill list (28,000 characters with each skill's signs), so the
+prompt was 20 times the transcript. Here:
+- S1 and S2 get a compact skill list (code and name only); S2 only the strands its problems use, 4 grades down.
+- S2 and S2b run as ONE call for up to 5 consecutive problems: the chain of moves and the tutor's maths together.
+- S3 gets only the moves it can cite.
+The code checks (_check_chain, _check_tutor_errors, verify_statuses, derive_help, rank, apply_rulebook) are v2's.
+"""
+import asyncio
+from typing import Optional
+
+from . import skill_map
+from .llm import generate_json
+from . import v2
+from .v2 import LLM
+
+VERSION = "topi-v2.0-r12-lean"
+WINDOW_PROBLEMS = 5
+WINDOW_SEGMENTS = 200
+
+
+def compact_nodes(grade: Optional[int], strands: Optional[set] = None, grades_down: Optional[int] = None) -> str:
+    out = []
+    for n in skill_map.for_grade(grade):
+        if strands and n["id"][0] not in strands:
+            continue
+        if grades_down is not None and isinstance(grade, int) and n["grade"] < grade - grades_down:
+            continue
+        out.append(f'{n["id"]} — {n["name_vi"]}')
+    return "\n".join(out)
+
+
+LEAN_SYSTEM = ("You analyse SEVERAL consecutive problems of one recorded 1:1 maths lesson in Vietnamese. For EACH problem "
+               "listed in the prompt, do job A and job B on that problem's own segment range only.\n\n"
+               "JOB A — the problem's chain of moves. Its rules:\n" + v2.S2_SYSTEM +
+               "\n\nJOB B — the tutor's mathematics in the same problem. Its rules:\n" + v2.S2B_SYSTEM +
+               "\n\nFINAL OUTPUT FORMAT (it replaces the output formats above): ONE JSON object, no markdown: "
+               '{"problems": [{"id": "<problem id as listed>", "chain": [<job A moves>], "unclear": [<segment indices>], '
+               '"tutor_errors": [<job B errors>]}]}, one entry per listed problem, in the order listed. '
+               "Cite only segments inside that problem's range.")
+
+
+def windows(problems: list[dict], n_seg: int) -> list[list[dict]]:
+    out, cur = [], []
+    for p in sorted(problems, key=lambda p: p["start_seg"]):
+        if cur and (len(cur) >= WINDOW_PROBLEMS or min(n_seg, p["end_seg"] + 3) - cur[0]["start_seg"] > WINDOW_SEGMENTS):
+            out.append(cur)
+            cur = []
+        cur.append(p)
+    if cur:
+        out.append(cur)
+    return out
+
+
+async def s2_lean(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
+                  concurrency: int = 6) -> tuple[dict, list]:
+    known = skill_map.by_id()
+    sem = asyncio.Semaphore(concurrency)
+    dropped: list = []
+    chains: dict = {}
+
+    async def one(win: list[dict]) -> None:
+        a = win[0]["start_seg"]
+        b = min(len(segments), max(p["end_seg"] for p in win) + 3)
+        strands = {p["skill_node"][0] for p in win if p.get("skill_node")} or None
+        nodes = compact_nodes(grade, strands, grades_down=4)
+        listing = "\n".join(f"- {p['id']}: {p.get('topic')} (giai đoạn {p.get('phase')}), đoạn {p['start_seg']}–"
+                            f"{min(len(segments) - 1, p['end_seg'] + 2)}" for p in win)
+        async with sem:
+            out = await llm(None, model=model, feature="topi2_lean_chain", system=LEAN_SYSTEM, temperature=0.1,
+                            prompt=f"Nút kỹ năng:\n{nodes}\n\nLớp: {grade}\n\nCác bài:\n{listing}\n\nĐoạn:\n{v2._segs(segments, a, b)}")
+        out = out if isinstance(out, dict) else {}
+        got = {str(x.get("id")): x for x in out.get("problems") or [] if isinstance(x, dict)}
+        for p in win:
+            x = got.get(p["id"]) or {}
+            if not x:
+                dropped.append({"step": "S2", "label": p["id"], "reason": "problem_missing_in_window"})
+            lo, hi = p["start_seg"], min(len(segments), p["end_seg"] + 3) - 1
+            chain = v2._check_chain(p["id"], x.get("chain") or [], x.get("unclear") or [], lo, hi, segments, known, dropped)
+            terr = v2._check_tutor_errors(p["id"], x.get("tutor_errors") or [], lo, hi + 1, segments, dropped)
+            chains[p["id"]] = {"chain": chain, "tutor_errors": terr}
+    await asyncio.gather(*(one(w) for w in windows(problems, len(segments))))
+    return chains, dropped
+
+
+async def run(client, segments: list[dict], grade: Optional[int], *, model: str, llm: LLM = generate_json) -> dict:
+    full_list = skill_map.prompt_list(grade)
+    short_list = compact_nodes(grade)
+
+    async def llm_s1(c, **kw):
+        # S1 is v2's; only its skill list is swapped for the compact one.
+        if kw.get("feature") == "topi2_map":
+            kw["prompt"] = kw["prompt"].replace(full_list, short_list).replace("(id — tên — dấu hiệu)", "(id — tên)")
+        return await llm(c, **kw)
+    lesson_map, d1 = await v2.s1(llm_s1, model, segments, grade)
+    probs = [p for p in lesson_map["problems"] if p.get("phase") != "off_topic"]
+    chains, d2 = await s2_lean(llm, model, segments, grade, probs)
+    d2 += v2.verify_statuses(probs, chains)
+    d2 += v2.derive_help(chains)
+    synth, d3 = await v2.s3(llm, model, probs, chains, compact=True)
+    gaps = v2.rank(synth, chains, segments, grade)
+    written, d4 = await v2.s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
+    terr = [dict(e, t=v2._t(segments[e["seg"]].get("start", 0)), problem=pid) for pid, c in chains.items() for e in c.get("tutor_errors") or []]
+    return v2.apply_rulebook({"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
+                              "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
+                                       "check": written["check"]},
+                              "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
+                              "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}, segments)

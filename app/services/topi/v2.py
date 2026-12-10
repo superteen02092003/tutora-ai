@@ -110,6 +110,36 @@ Rules:
 10. what_wrong / corrects: copy numbers and expressions exactly as said in the segment (do not replace a spoken number with the right one); a root covers only what is said under it (căn x cộng một = √x + 1)."""
 
 
+def _check_chain(pid: str, items: list, unclear: list, lo: int, hi: int, segments: list[dict], known: dict,
+                 dropped: list) -> list:
+    """The code checks on the moves the model wrote for one problem (rounds 2-9): a cited segment inside the
+    problem, the right speaker for the move, statuses and skill codes known, unclear and misread lines marked."""
+    chain = []
+    for k, m in enumerate(items):
+        # r2: the model cites a segment; words and speaker come from the transcript, never from the model.
+        s, move = m.get("seg"), m.get("move")
+        sp = segments[s].get("speaker") if isinstance(s, int) and 0 <= s < len(segments) else None
+        actor = "pupil" if move in PUPIL_MOVES else ("tutor" if move in TUTOR_MOVES else None)
+        ok = (isinstance(s, int) and lo <= s <= hi and actor is not None
+              and sp in (("student", "unknown") if actor == "pupil" else ("tutor", "unknown")))
+        if not ok:
+            dropped.append({"step": "S2", "label": f"{pid}#{k}", "reason": "speaker_move_or_seg"})
+            continue
+        m = dict(m, actor=actor, quote=str(segments[s].get("text", ""))[:300])
+        if actor == "pupil" and m.get("correct") in (False, "partial") and m.get("status") not in STATUSES:
+            m["status"] = "candidate_misconception"
+        if m.get("skill_node") not in known:
+            m["skill_node"] = ""
+        if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (unclear):
+            m["correct"], m["unclear"] = None, True
+        if root_scope_misread(m, segments[s].get("text", "")):
+            # r9: the prompt rule did not hold (H9HG round 8, 1:35:21): "căn x cộng một" read as √(x + 1).
+            m["correct"], m["unclear"], m["corrects"] = None, True, ""
+            dropped.append({"step": "S2", "label": f"{pid}#{k}", "reason": "root_scope_misread"})
+        chain.append(m)
+    return chain
+
+
 async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
              concurrency: int = 6) -> tuple[dict, list]:
     nodes = skill_map.prompt_list(grade)
@@ -127,30 +157,7 @@ async def s2(llm: LLM, model: str, segments: list[dict], grade: Optional[int], p
                             # prefix across a lesson's problems (0 cached tokens of ~340k when the topic came first).
                             prompt=f"Nút kỹ năng:\n{nodes}\n\nLớp: {grade}\n\nBài: {p.get('topic')} (giai đoạn {p.get('phase')})\n\nĐoạn:\n{_segs(segments, a, b)}")
         out = out if isinstance(out, dict) else {}
-        lo, hi = a, b - 1
-        chain = []
-        for k, m in enumerate(out.get("chain") or []):
-            # r2: the model cites a segment; words and speaker come from the transcript, never from the model.
-            s, move = m.get("seg"), m.get("move")
-            sp = segments[s].get("speaker") if isinstance(s, int) and 0 <= s < len(segments) else None
-            actor = "pupil" if move in PUPIL_MOVES else ("tutor" if move in TUTOR_MOVES else None)
-            ok = (isinstance(s, int) and lo <= s <= hi and actor is not None
-                  and sp in (("student", "unknown") if actor == "pupil" else ("tutor", "unknown")))
-            if not ok:
-                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "speaker_move_or_seg"})
-                continue
-            m = dict(m, actor=actor, quote=str(segments[s].get("text", ""))[:300])
-            if actor == "pupil" and m.get("correct") in (False, "partial") and m.get("status") not in STATUSES:
-                m["status"] = "candidate_misconception"
-            if m.get("skill_node") not in known:
-                m["skill_node"] = ""
-            if str(segments[s].get("text", "")).lstrip().upper().startswith("[KHÔNG RÕ]") or s in (out.get("unclear") or []):
-                m["correct"], m["unclear"] = None, True
-            if root_scope_misread(m, segments[s].get("text", "")):
-                # r9: the prompt rule did not hold (H9HG round 8, 1:35:21): "căn x cộng một" read as √(x + 1).
-                m["correct"], m["unclear"], m["corrects"] = None, True, ""
-                dropped.append({"step": "S2", "label": f"{p['id']}#{k}", "reason": "root_scope_misread"})
-            chain.append(m)
+        chain = _check_chain(p["id"], out.get("chain") or [], out.get("unclear") or [], a, b - 1, segments, known, dropped)
         return p["id"], {"chain": chain, "tutor_errors": []}
     results = await asyncio.gather(*(one(p) for p in problems))
     return dict(results), dropped
@@ -188,6 +195,26 @@ Output ONE JSON object, no markdown:
 Rules: report only errors you have recomputed; self_corrected true if the tutor fixes it within a few lines; if a number may just be misheard, set sure false. [] if the tutor's maths is right."""
 
 
+def _check_tutor_errors(pid: str, items: list, a: int, b: int, segments: list[dict], dropped: list) -> list:
+    """The code checks on the tutor errors the model wrote for one problem: a cited segment inside the range,
+    SymPy re-does every arithmetic claim, shown only when sure and not self-corrected (rounds 2-4)."""
+    kept = []
+    for k, e in enumerate(items):
+        s = e.get("seg")
+        if not (isinstance(s, int) and a <= s < b) or not e.get("what"):
+            dropped.append({"step": "S2b", "label": f"{pid}.tutor_errors[{k}]", "reason": "bad_seg"})
+            continue
+        claimed, correct = e.get("claimed") or "", e.get("correct") or ""
+        # Arithmetic claims are re-done by SymPy: the tutor's equality must be false and the fix true.
+        if claimed and (mathcheck.identity_holds(claimed) is not False or (correct and mathcheck.identity_holds(correct) is not True)):
+            dropped.append({"step": "S2b", "label": f"{pid}.tutor_errors[{k}]", "reason": "sympy_disagrees"})
+            continue
+        # r4: shown to the tutor only when sure and not fixed by the tutor within a few turns.
+        kept.append(dict(e, quote=str(segments[s].get("text", ""))[:300], verified=bool(claimed),
+                         show=bool(e.get("sure")) and not bool(e.get("self_corrected"))))
+    return kept
+
+
 async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
               chains: dict, concurrency: int = 6) -> list:
     sem = asyncio.Semaphore(concurrency)
@@ -201,20 +228,7 @@ async def s2b(llm: LLM, model: str, segments: list[dict], grade: Optional[int], 
             out = await llm(None, model=model, feature="topi2_tutor_maths", system=S2B_SYSTEM, temperature=0.1,
                             prompt=f"Lớp: {grade}\n\nBài: {p.get('topic')}\n\nĐoạn:\n{_segs(segments, a, b)}")
         out = out if isinstance(out, dict) else {}
-        kept = []
-        for k, e in enumerate(out.get("tutor_errors") or []):
-            s = e.get("seg")
-            if not (isinstance(s, int) and a <= s < b) or not e.get("what"):
-                dropped.append({"step": "S2b", "label": f"{p['id']}.tutor_errors[{k}]", "reason": "bad_seg"})
-                continue
-            claimed, correct = e.get("claimed") or "", e.get("correct") or ""
-            # Arithmetic claims are re-done by SymPy: the tutor's equality must be false and the fix true.
-            if claimed and (mathcheck.identity_holds(claimed) is not False or (correct and mathcheck.identity_holds(correct) is not True)):
-                dropped.append({"step": "S2b", "label": f"{p['id']}.tutor_errors[{k}]", "reason": "sympy_disagrees"})
-                continue
-            # r4: shown to the tutor only when sure and not fixed by the tutor within a few turns.
-            kept.append(dict(e, quote=str(segments[s].get("text", ""))[:300], verified=bool(claimed),
-                             show=bool(e.get("sure")) and not bool(e.get("self_corrected"))))
+        kept = _check_tutor_errors(p["id"], out.get("tutor_errors") or [], a, b, segments, dropped)
         chains.setdefault(p["id"], {"chain": [], "tutor_errors": []})["tutor_errors"] = kept
     await asyncio.gather(*(one(p) for p in problems))
     return dropped
@@ -275,7 +289,8 @@ Rules:
 6. Only refs from the input."""
 
 
-def _s3_input(problems: list[dict], chains: dict) -> str:
+def _s3_input(problems: list[dict], chains: dict, compact: bool = False) -> str:
+    """compact (r12, lean path): only the moves S3 can cite - pupil moves and tutor corrections - with short quotes."""
     rows = []
     for p in problems:
         c = chains.get(p["id"]) or {}
@@ -284,14 +299,21 @@ def _s3_input(problems: list[dict], chains: dict) -> str:
                      "moves": [{"ref": f"{p['id']}#{k}", "actor": m["actor"], "move": m["move"], "correct": m.get("correct"),
                                 "what_wrong": m.get("what_wrong", ""), "skill_node": m.get("skill_node", ""), "quote": m.get("quote", ""),
                                 "status": m.get("status", ""), "corrects": m.get("corrects", ""), "independent": m.get("independent", True)}
-                               for k, m in enumerate(c.get("chain") or [])],
+                               for k, m in enumerate(c.get("chain") or [])
+                               if not compact or m["actor"] == "pupil" or (m.get("corrects") or "").strip()],
                      "tutor_errors": [e.get("what") for e in c.get("tutor_errors") or []]})
+        if compact:
+            for mv in rows[-1]["moves"]:
+                mv["quote"] = mv["quote"][:120]
+                for k_ in ("corrects", "what_wrong", "status"):
+                    if not mv.get(k_):
+                        mv.pop(k_, None)
     return json.dumps(rows, ensure_ascii=False)
 
 
-async def s3(llm: LLM, model: str, problems: list[dict], chains: dict) -> tuple[dict, list]:
+async def s3(llm: LLM, model: str, problems: list[dict], chains: dict, compact: bool = False) -> tuple[dict, list]:
     out = await llm(None, model=model, feature="topi2_synth", system=S3_SYSTEM, temperature=0.1,
-                    prompt="Các bài và nước đi:\n" + _s3_input(problems, chains))
+                    prompt="Các bài và nước đi:\n" + _s3_input(problems, chains, compact))
     out = out if isinstance(out, dict) else {}
     moves = {f"{pid}#{k}": (pid, m) for pid, c in chains.items() for k, m in enumerate(c.get("chain") or [])}
     pinfo = {p["id"]: p for p in problems}
