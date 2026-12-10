@@ -16,7 +16,7 @@ from .evidence import chunks
 from .llm import generate_json
 from .report import has_ids, shorten, strip_ids
 
-VERSION = "topi-v2.0-r12d"
+VERSION = "topi-v2.0-r12e"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
 FAR_BELOW = 3
 PUPIL_MOVES = {"attempt", "answer", "question", "silent"}
@@ -102,6 +102,11 @@ Rules:
    - gives_answer: states the answer of the step or the task.
    - confirms: ONLY a bare "đúng rồi" ("right") with no content; a tutor move with maths content is never "confirms".
 2. "correct" is for pupil moves only: judge the maths yourself; a pupil repeating the tutor's words is not an attempt.
+2b. Judging a pupil's answer (r12e, Khanh's hand check of 5 grade-8 lessons):
+   - Judge it against what the tutor actually asked: an answer that answers the question is right, even if it does not name more than was asked ("là gì của AC?" "trung điểm" is right).
+   - The transcript's speaker turns can be cut wrongly: a pupil's last words may open the tutor's next turn ("HS: trung điểm của" then "GS: a c đúng rồi…"). When a tutor turn begins with words that complete the pupil's unfinished answer, treat them as the pupil's.
+   - Then read the tutor's reaction in the WHOLE problem, not only the next turn: the tutor may check for a few turns before confirming or correcting. Confirming takes many forms (ừ, đúng, chuẩn, chính xác, được, ok, giỏi, repeating the answer and moving on, writing it down); so does correcting (chưa đúng, không phải, phải là…, xem lại, chắc chưa?, asking the same question again, redoing the step). These are examples, not a list.
+   - If the pupil's words are cut and the tutor's reaction does not show right or wrong, set correct null and put the index in "unclear"; never log it as an error.
 3. A wrong step the pupil copies from the tutor is not the pupil's error.
 4. Never judge a pupil move only from a [KHÔNG RÕ] line: put its index in "unclear" and set correct null.
 5. skill_node: the skill the move actually uses (a wrong product is a multiplication skill even inside a geometry task).

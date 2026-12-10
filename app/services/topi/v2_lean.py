@@ -16,7 +16,7 @@ from .llm import generate_json
 from . import v2
 from .v2 import LLM
 
-VERSION = "topi-v2.0-r12d-lean"
+VERSION = "topi-v2.0-r12e-lean"
 WINDOW_PROBLEMS = int(__import__("os").environ.get("TOPI_LEAN_WINDOW", "1"))  # problems per call; 1 = one call per problem
 WINDOW_SEGMENTS = 200
 
