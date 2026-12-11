@@ -110,6 +110,7 @@ class TopiChatResponse(BaseModel):
     sentences: list[dict[str, Any]] = Field(default_factory=list)
     citations: list[dict[str, Any]] = Field(default_factory=list)
     lessons_read: list[str] = Field(default_factory=list)
+    reading: dict[str, Any] = Field(default_factory=dict)
     skills: list[str] = Field(default_factory=list)
     unsure: str = ""
     citation_check: dict[str, Any] = Field(default_factory=dict)

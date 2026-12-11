@@ -115,7 +115,7 @@ def test_unsupported_claim_is_rewritten_then_dropped(monkeypatch):
     monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
     out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
                                   lessons=[{"lesson_id": "A", "date": "2026-12-01", "topi": _topi(),
-                                            "segments": SEGS}]))
+                                            "segments": SEGS}], read_mode="full"))
     assert calls["answer"] == 2  # viết lại một lần
     assert out["lessons_read"] == ["A"]
     assert "EC" not in out["answer"] and "AD" in out["answer"]  # ý chưa chứng minh bị bỏ
@@ -155,3 +155,28 @@ def test_follow_up_keeps_previous_lesson():
     L = [{"lesson_id": "A", "date": "2026-11-27"}, {"lesson_id": "D", "date": "2026-12-08"}]
     assert chat.resolve_lessons("vậy em có mắc lỗi gì không", L, previous=["D"]) == ["D"]
     assert chat.resolve_lessons("còn buổi đầu thì sao", L, previous=["D"]) == ["A"]
+
+
+def test_problems_mode_reads_only_picked_problems_then_falls_back(monkeypatch):
+    seen = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        seen.append((feature, prompt))
+        if feature == "topi_chat_select":
+            return {"problems": [{"lesson": "A", "id": "P1-X1"}], "whole_lesson": False}
+        if feature == "topi_chat_verify":
+            # ý về lượt #1 chỉ đúng khi bản ghi đầy đủ đã được đọc
+            full = any("BẢN GHI BUỔI A" in p for f, p in seen if f == "topi_chat")
+            return {"verdicts": [{"i": 0, "supported": "yes" if full else "no", "why": "x"}]}
+        return {"sentences": [{"text": "Em nói EC.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]}]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    topi = _topi()
+    topi["map"]["problems"][0].update({"start_seg": 3, "end_seg": 4})  # bài P1-X1 = lượt 3–4
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
+                                  lessons=[{"lesson_id": "A", "date": "2026-12-01", "topi": topi, "segments": SEGS}]))
+    first = next(p for f, p in seen if f == "topi_chat")
+    assert "MỤC LỤC BUỔI A" in first and "LỜI NÓI ĐÃ CHỌN BUỔI A" in first and "BẢN GHI BUỔI A" not in first
+    assert out["reading"]["mode"] == "problems" and out["reading"]["picked"] == ["P1-X1"]
+    assert out["reading"]["fell_back"] is True and out["citation_check"]["dropped"] == 0
+    assert out["reading"]["prompt_tokens_est"] > 0

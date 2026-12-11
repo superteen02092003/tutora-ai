@@ -273,44 +273,138 @@ def skill_titles(grade: int | None) -> dict[str, str]:
     return {n["id"]: n["name_vi"] for n in skill_map.for_grade(grade)}
 
 
+SELECT = """Bạn chọn những BÀI TOÁN trong MỤC LỤC của buổi học cần đọc lời nói để trả lời câu hỏi của gia sư về học sinh.
+Mỗi bài có mã, chủ đề, kỹ năng, khoảng thời gian và số lượt em sai. Chọn ít nhất có thể nhưng đủ: tối đa 4 bài.
+- Câu hỏi về một lỗi, một kỹ năng, một chỗ cụ thể: chọn các bài có kỹ năng hoặc chủ đề đó (ưu tiên bài em sai).
+- Câu hỏi tổng quan mà mục lục đã đủ (buổi học gì, có mấy bài): "problems" để trống.
+- Câu hỏi cần xem khắp buổi mà không đoán được bài nào (ví dụ thái độ, mệt, tập trung, lỗi của gia sư): "whole_lesson": true.
+Trả về JSON: {"problems": [{"lesson": "mã buổi", "id": "mã bài"}], "whole_lesson": false}"""
+
+
+def outline(topi: dict, segs: list[dict], titles: dict[str, str]) -> list[dict]:
+    """Mục lục buổi từ kết quả Topi v2: mỗi bài một dòng (chủ đề, kỹ năng, khoảng lượt, số lượt em sai)."""
+    errs: dict[str, int] = {}
+    for pid, ch in (topi.get("chains") or {}).items():
+        errs[pid] = sum(1 for x in ch.get("chain", []) if x.get("actor") == "pupil" and x.get("correct") is False)
+    out = []
+    for p in (topi.get("map") or {}).get("problems", []):
+        a, b = p.get("start_seg"), p.get("end_seg")
+        if not isinstance(a, int) or not isinstance(b, int):
+            continue
+        a, b = max(0, a), min(len(segs) - 1, b)
+        out.append({"id": p.get("id"), "topic": p.get("topic"), "skill": p.get("skill_node"),
+                    "skill_name": short_name(titles.get(p.get("skill_node") or "")), "phase": p.get("phase"),
+                    "from": P.clock(segs[a].get("start", 0)) if segs else None,
+                    "to": P.clock(segs[b].get("start", 0)) if segs else None,
+                    "turns": [a, b], "pupil_errors": errs.get(p.get("id"), 0)})
+    return out
+
+
+def turns_text(lesson_id: str, segs: list[dict], idx: list[int]) -> str:
+    lines, last = [], None
+    for i in idx:
+        if last is not None and i > last + 1:
+            lines.append("  …")
+        s = segs[i]
+        lines.append(f"[#{i} {P.clock(s.get('start', 0))}] {'GS' if s.get('speaker') == 'tutor' else 'HS'}: {s.get('text', '')}")
+        last = i
+    return "\n".join(lines)
+
+
+def problem_turns(outl: list[dict], ids: set[str], n: int, margin: int = 2) -> list[int]:
+    keep: set[int] = set()
+    for o in outl:
+        if o["id"] in ids:
+            keep.update(range(max(0, o["turns"][0] - margin), min(n, o["turns"][1] + margin + 1)))
+    return sorted(keep)
+
+
 async def answer(client, *, student_id: str, grade: int | None, question: str, lessons: list[dict],
                  focus_lesson_id: str | None = None, corrections: list[dict] | None = None,
-                 history: list[dict] | None = None, model: str = "gpt-6-luna") -> dict:
+                 history: list[dict] | None = None, model: str = "gpt-6-luna",
+                 read_mode: str = "problems") -> dict:
+    """read_mode: "problems" = đọc mục lục buổi và lời nói của các bài liên quan (lùi về cả buổi khi
+    không chứng minh được); "full" = đọc cả bản ghi của buổi được hỏi."""
     titles = skill_titles(grade)
     prof = P.build(student_id, lessons, corrections, titles)
     transcripts = {L["lesson_id"]: L.get("segments") or [] for L in lessons}
+    topis = {L["lesson_id"]: L.get("topi") or {} for L in lessons}
     prev = next((h.get("lessons_read") for h in reversed(history or []) if h.get("lessons_read")), None)
     read = resolve_lessons(question, lessons, focus_lesson_id, prev)
     dates = {L["lesson_id"]: dm(L.get("date")) for L in lessons}
+    usage = {"calls": 0, "prompt_chars": 0}
+
+    async def call(feature: str, system: str, prompt: str):
+        usage["calls"] += 1
+        usage["prompt_chars"] += len(system) + len(prompt)
+        res = await generate_json(client, model=model, feature=feature, system=system, prompt=prompt)
+        return res if isinstance(res, dict) else {}
+
     lo = max(1, (grade or 6) - 2)
     smap = "\n".join(f"{n['id']} {n['name_vi']}" for n in skill_map.for_grade(grade) if n["grade"] >= lo)
-    ctx = (f"BẢN ĐỒ KỸ NĂNG:\n{smap}\n\nHỒ SƠ HỌC SINH:\n{json.dumps(compact(prof), ensure_ascii=False)}"
-           f"\n\nSỐ ĐẾM TÍNH SẴN:\n{json.dumps(counts(prof), ensure_ascii=False)}")
-    for lid in read:
-        ctx += f"\n\nBẢN GHI BUỔI {lid}:\n{transcript_text(lid, transcripts[lid])}"
+    base = (f"BẢN ĐỒ KỸ NĂNG:\n{smap}\n\nHỒ SƠ HỌC SINH:\n{json.dumps(compact(prof), ensure_ascii=False)}"
+            f"\n\nSỐ ĐẾM TÍNH SẴN:\n{json.dumps(counts(prof), ensure_ascii=False)}")
     past = history_text(history)
-    if past:
-        ctx += f"\n\nCÁC LƯỢT HỎI ĐÁP TRƯỚC (cũ → mới):\n{past}"
-    prompt = f"{ctx}\n\nCÂU HỎI CỦA GIA SƯ: {question}"
+    tail = (f"\n\nCÁC LƯỢT HỎI ĐÁP TRƯỚC (cũ → mới):\n{past}" if past else "") + f"\n\nCÂU HỎI CỦA GIA SƯ: {question}"
 
-    draft = await generate_json(client, model=model, feature="topi_chat", system=SYSTEM, prompt=prompt)
-    draft = draft if isinstance(draft, dict) else {}
-    sentences = resolve_turns(draft.get("sentences") or [], transcripts)
-    await verify(client, model, sentences, transcripts)
-    retried = False
-    if bad(sentences):
-        retried = True
-        fb = "\n".join(f"- \"{x['text']}\": {x.get('why', '')}" for x in bad(sentences))
-        redo = await generate_json(
-            client, model=model, feature="topi_chat", system=SYSTEM,
-            prompt=(f"{prompt}\n\nBẢN NHÁP TRƯỚC có các ý CHƯA được lượt trích chứng minh:\n{fb}\n"
-                    "Viết lại toàn bộ câu trả lời: mỗi ý 'pupil' chỉ nói đúng điều các lượt cho thấy và chọn đúng lượt; "
-                    "bỏ ý không tìm được lượt chứng minh."))
-        redo = redo if isinstance(redo, dict) else {}
-        sentences2 = resolve_turns(redo.get("sentences") or [], transcripts)
-        if sentences2:
-            await verify(client, model, sentences2, transcripts)
-            sentences, draft = sentences2, redo
+    def full_ctx() -> str:
+        return base + "".join(f"\n\nBẢN GHI BUỔI {lid} (buổi {dates.get(lid, '')}):\n{transcript_text(lid, transcripts[lid])}"
+                              for lid in read)
+
+    async def problems_ctx() -> tuple[str, dict]:
+        outl = {lid: outline(topis[lid], transcripts[lid], titles) for lid in read}
+        listing = "\n\n".join(f"MỤC LỤC BUỔI {lid} (buổi {dates.get(lid, '')}):\n{json.dumps(outl[lid], ensure_ascii=False)}"
+                               for lid in read)
+        pick = await call("topi_chat_select", SELECT, f"{listing}{tail}")
+        info = {"picked": [], "whole_lesson": bool(pick.get("whole_lesson"))}
+        ctx = base + "\n\n" + listing
+        for lid in read:
+            segs = transcripts[lid]
+            if info["whole_lesson"] or not outl[lid]:
+                idx = list(range(len(segs)))
+            else:
+                ids = {str(x.get("id")) for x in pick.get("problems") or [] if str(x.get("lesson")) == lid}
+                info["picked"] += sorted(ids)
+                idx = problem_turns(outl[lid], ids, len(segs))
+            if idx:
+                ctx += f"\n\nLỜI NÓI ĐÃ CHỌN BUỔI {lid} (buổi {dates.get(lid, '')}; '…' = phần bỏ qua):\n{turns_text(lid, segs, idx)}"
+        return ctx, info
+
+    async def draft_and_check(ctx: str) -> tuple[list[dict], dict, bool]:
+        prompt = ctx + tail
+        draft = await call("topi_chat", SYSTEM, prompt)
+        sentences = resolve_turns(draft.get("sentences") or [], transcripts)
+        await verify_counted(sentences)
+        retried = False
+        if bad(sentences):
+            retried = True
+            fb = "\n".join(f"- \"{x['text']}\": {x.get('why', '')}" for x in bad(sentences))
+            redo = await call("topi_chat", SYSTEM,
+                              f"{prompt}\n\nBẢN NHÁP TRƯỚC có các ý CHƯA được lượt trích chứng minh:\n{fb}\n"
+                              "Viết lại toàn bộ câu trả lời: mỗi ý 'pupil'/'tutor' chỉ nói đúng điều các lượt cho thấy và "
+                              "chọn đúng lượt; bỏ ý không tìm được lượt chứng minh.")
+            sentences2 = resolve_turns(redo.get("sentences") or [], transcripts)
+            if sentences2:
+                await verify_counted(sentences2)
+                sentences, draft = sentences2, redo
+        return sentences, draft, retried
+
+    async def verify_counted(sentences: list[dict]) -> None:
+        block = verify_block(sentences, transcripts)
+        if block:
+            usage["calls"] += 1
+            usage["prompt_chars"] += len(VERIFY) + len(block)
+        await verify(client, model, sentences, transcripts)
+
+    mode, fell_back, pick_info = ("full" if read_mode == "full" or not read else "problems"), False, None
+    if mode == "problems":
+        ctx, pick_info = await problems_ctx()
+        sentences, draft, retried = await draft_and_check(ctx)
+        if bad(sentences):  # chọn bài chưa đủ: đọc cả buổi
+            fell_back = True
+            sentences, draft, retried = await draft_and_check(full_ctx())
+    else:
+        sentences, draft, retried = await draft_and_check(full_ctx())
     for x in sentences:
         x["text"] = humanize(x["text"], titles, dates)
     dropped = bad(sentences)
@@ -333,6 +427,9 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         "skills": draft.get("skills") or [],
         "unsure": draft.get("unsure", "") or "",
         "lessons_read": read,
+        "reading": {"mode": mode, "fell_back": fell_back, "picked": (pick_info or {}).get("picked", []),
+                    "whole_lesson": (pick_info or {}).get("whole_lesson", False),
+                    "calls": usage["calls"], "prompt_tokens_est": usage["prompt_chars"] // 4},
         "citation_check": {"pupil_claims": len(pupil), "supported": sum(1 for x in pupil if x.get("supported") == "yes"),
                            "dropped": len(dropped), "dropped_items": [{"text": x["text"], "why": x.get("why")} for x in dropped],
                            "retried": retried, "uncertain": sum(1 for c in citations if c.get("uncertain"))},
