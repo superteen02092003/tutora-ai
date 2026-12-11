@@ -76,6 +76,8 @@ def test_resolve_lessons_from_question():
     assert chat.resolve_lessons("buổi thứ 2", L) == ["B"]
     assert chat.resolve_lessons("buổi trước em có hiểu không", L, focus="C") == ["C", "B"]
     assert chat.resolve_lessons("em tiến bộ thế nào", L) == []
+    sk = {"A": {"H8.03"}, "B": {"H8.03"}, "C": {"H8.03"}, "D": {"N8.07"}}
+    assert chat.resolve_lessons("So với buổi đầu tiên, em có bớt nhầm không?", L, skills_by_lesson=sk) == ["A", "C"]
     assert chat.resolve_lessons("qua các buổi vừa rồi em thế nào", L) == []
     assert chat.resolve_lessons("hôm nay em có mệt không", L, focus="B") == ["B"]
     assert len(chat.resolve_lessons("1/12, 4/12 và 27/11", L)) == 2

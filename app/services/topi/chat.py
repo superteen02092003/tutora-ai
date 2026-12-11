@@ -26,9 +26,9 @@ STATUS_VI = {"improving": "đang tiến bộ", "not_yet": "chưa tiến bộ", "
              "no_errors": "chưa thấy lỗi", "unclear": "chưa đủ bằng chứng"}
 
 SYSTEM = """Bạn là Topi, trợ lý của gia sư toán. Trả lời câu hỏi của gia sư về MỘT học sinh, CHỈ dựa trên các nguồn được đưa:
-1. HỒ SƠ HỌC SINH: mỗi kỹ năng có trạng thái (code tính, quy tắc chặt) và dòng thời gian từng buổi: "solo_right_all" = mọi lượt em tự làm đúng; "solo_right_3plus_words" = phần trong đó có lời đáp từ 3 từ; "errors" = lượt sai; "unfinished" = lượt chưa trọn; bằng chứng có mã lượt "turn".
+1. HỒ SƠ HỌC SINH: mỗi kỹ năng có tên, trạng thái (code tính, quy tắc chặt) và số đếm từng buổi ("by_lesson"): "solo_right_all" = mọi lượt em tự làm đúng; "solo_right_3plus_words" = phần trong đó có lời đáp từ 3 từ; "errors" = lượt sai; "unfinished" = lượt chưa trọn. Với buổi đang đọc, "evidence" cho mã lượt "turn" của các lượt sai/đúng tiêu biểu (lời nói xem trong bản ghi).
 2. SỐ ĐẾM TÍNH SẴN: dùng đúng các số này, không tự cộng.
-3. BẢN ĐỒ KỸ NĂNG: mã và tên. Hồ sơ chỉ chứa những kỹ năng Topi đã phát hiện.
+3. Khi có bản ghi: BẢN ĐỒ KỸ NĂNG (mã và tên). Hồ sơ chỉ chứa những kỹ năng Topi đã phát hiện.
 4. Có thể có BẢN GHI của 1–2 buổi: mỗi lượt có mã [#n], mốc giờ, người nói (GS = gia sư, HS = học sinh). Máy chép, có thể nghe nhầm, nhất là lời ngắn.
 Quy tắc:
 - Trả lời thẳng câu hỏi, văn xuôi ngắn như đồng nghiệp nhắn tin: 2–4 ý, tổng tối đa khoảng 90 từ (câu hỏi đếm số: 120 từ). Không gạch đầu dòng, tiêu đề, bảng. Chỉ 1–2 điều quan trọng nhất; không đọc lại cả hồ sơ.
@@ -72,36 +72,38 @@ def counts(profile: dict) -> dict:
     by_skill: dict[str, dict] = {}
     for node, sk in profile["skills"].items():
         tot = {k: 0 for k in keys}
-        series = []
         for e in sk["timeline"]:
             L = by_lesson.setdefault(e["lesson"], {"date": e["date"], "skills": [], **{k: 0 for k in keys}})
             L["skills"].append(node)
             for k in keys:
                 L[k] += e.get(k, 0)
                 tot[k] += e.get(k, 0)
-            series.append(f"{e['date']}: {e['errors']} lỗi")
-        by_skill[node] = {"errors_by_lesson": series, "total": tot, "lessons": len(sk["timeline"])}
+        by_skill[node] = {"total": tot, "lessons": len(sk["timeline"])}
     return {"note": "solo_right = mọi lượt tự làm đúng; solo_strong = phần có lời đáp từ 3 từ; đếm lượt, không đếm bài",
             "by_lesson": by_lesson, "by_skill": by_skill}
 
 
-def compact(profile: dict) -> dict:
-    out = {"pupil_id": profile["pupil_id"],
-           "lessons": [f"{x['lesson']} ({x['date']})" for x in profile["lessons"]], "skills": []}
+def compact(profile: dict, read: list[str] | None = None) -> dict:
+    """Hồ sơ gửi cho mô hình, gọn: mọi kỹ năng với trạng thái và số đếm từng buổi; bằng chứng (lượt,
+    lời trích) chỉ cho các buổi đang đọc. Gửi kèm mỗi lượt gọi nên mỗi token đều tính nhiều lần."""
+    read = set(read or [])
+    out = {"lessons": [f"{x['lesson']} ({x['date']})" for x in profile["lessons"]], "skills": []}
     for node, sk in profile["skills"].items():
-        out["skills"].append({
-            "skill": node, "title": sk.get("title"), "status": STATUS_VI.get(sk["status"], sk["status"]),
-            "latest": latest(sk["timeline"]),
-            "timeline": [{
-                "lesson": e["lesson"], "date": e["date"], "role": e.get("role"),
-                "solo_right_all": e.get("solo_right", 0), "solo_right_3plus_words": e.get("solo_strong", 0),
-                "errors": e["errors"], "unfinished": e.get("unfinished", 0),
-                "evidence": [{"turn": m.get("seg"), "t": m["t"], "quote": m["quote"],
-                              "wrong": m.get("what_wrong")} for m in e["error_moments"]]
-                + [{"turn": m.get("seg"), "t": m["t"], "quote": m["quote"], "solo_right": True} for m in e["solo_moments"]],
-            } for e in sk["timeline"]],
-            "tutor_corrections": sk.get("corrections", []),
-        })
+        row = {"skill": node, "title": short_name(sk.get("title")), "status": STATUS_VI.get(sk["status"], sk["status"]),
+               "by_lesson": []}
+        for e in sk["timeline"]:
+            item = {"lesson": e["lesson"], "solo_right_all": e.get("solo_right", 0),
+                    "solo_right_3plus_words": e.get("solo_strong", 0), "errors": e["errors"],
+                    "unfinished": e.get("unfinished", 0)}
+            if e.get("role"):
+                item["role"] = e["role"]
+            if e["lesson"] in read:
+                item["evidence"] = ([{"turn": m.get("seg"), "wrong": m.get("what_wrong")} for m in e["error_moments"]]
+                                    + [{"turn": m.get("seg"), "solo_right": True} for m in e["solo_moments"]])
+            row["by_lesson"].append(item)
+        if sk.get("corrections"):
+            row["tutor_corrections"] = sk["corrections"]
+        out["skills"].append(row)
     return out
 
 
@@ -111,7 +113,8 @@ MAX_TRANSCRIPTS = 2
 
 
 def resolve_lessons(question: str, lessons: list[dict], focus: str | None = None,
-                    previous: list[str] | None = None) -> list[str]:
+                    previous: list[str] | None = None,
+                    skills_by_lesson: dict[str, set[str]] | None = None) -> list[str]:
     """Buổi gia sư nhắc trong câu hỏi; nơi mở chat (focus) đứng đầu. Tối đa MAX_TRANSCRIPTS."""
     order = sorted(lessons, key=lambda L: L.get("date") or "")
     ids = [L["lesson_id"] for L in order]
@@ -141,6 +144,13 @@ def resolve_lessons(question: str, lessons: list[dict], focus: str | None = None
     for n in re.findall(r"buổi thứ\s*(\d+)", q):
         if 1 <= int(n) <= len(ids):
             add(ids[int(n) - 1])
+    # Câu so sánh ("so với buổi đầu", "có bớt…", "tiến bộ") mà chỉ nhắc một buổi: đọc thêm buổi GẦN NHẤT CÓ
+    # CÙNG KỸ NĂNG (buổi gần nhất có thể là chủ đề khác, không có gì để so).
+    if len(out) == 1 and re.search(r"so với|bớt|tiến bộ|khác gì|hơn trước", q):
+        mine = (skills_by_lesson or {}).get(out[0], set())
+        same = [lid for lid in ids if lid != out[0] and mine & (skills_by_lesson or {}).get(lid, set())]
+        if same:
+            add(same[-1])
     if not out and previous:  # câu nối tiếp không nhắc buổi nào: giữ buổi của câu trước
         for lid in previous:
             add(lid)
@@ -330,7 +340,10 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
     transcripts = {L["lesson_id"]: L.get("segments") or [] for L in lessons}
     topis = {L["lesson_id"]: L.get("topi") or {} for L in lessons}
     prev = next((h.get("lessons_read") for h in reversed(history or []) if h.get("lessons_read")), None)
-    read = resolve_lessons(question, lessons, focus_lesson_id, prev)
+    main_skills = {L["lesson_id"]: {n for n, sk in prof["skills"].items() for e in sk["timeline"]
+                                    if e["lesson"] == L["lesson_id"] and (e.get("role") or e["errors"] >= 2)}
+                   for L in lessons}
+    read = resolve_lessons(question, lessons, focus_lesson_id, prev, main_skills)
     dates = {L["lesson_id"]: dm(L.get("date")) for L in lessons}
     usage = {"calls": 0, "prompt_chars": 0}
 
@@ -342,8 +355,9 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
 
     lo = max(1, (grade or 6) - 2)
     smap = "\n".join(f"{n['id']} {n['name_vi']}" for n in skill_map.for_grade(grade) if n["grade"] >= lo)
-    base = (f"BẢN ĐỒ KỸ NĂNG:\n{smap}\n\nHỒ SƠ HỌC SINH:\n{json.dumps(compact(prof), ensure_ascii=False)}"
-            f"\n\nSỐ ĐẾM TÍNH SẴN:\n{json.dumps(counts(prof), ensure_ascii=False)}")
+    base = ((f"BẢN ĐỒ KỸ NĂNG:\n{smap}\n\n" if read else "")  # chỉ cần khi đọc bản ghi: gọi tên kỹ năng chưa ghi
+            + f"HỒ SƠ HỌC SINH:\n{json.dumps(compact(prof, read), ensure_ascii=False, separators=(',', ':'))}"
+            f"\n\nSỐ ĐẾM TÍNH SẴN:\n{json.dumps(counts(prof), ensure_ascii=False, separators=(',', ':'))}")
     past = history_text(history)
     tail = (f"\n\nCÁC LƯỢT HỎI ĐÁP TRƯỚC (cũ → mới):\n{past}" if past else "") + f"\n\nCÂU HỎI CỦA GIA SƯ: {question}"
 
