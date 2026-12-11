@@ -88,6 +88,13 @@ class TopiChatCorrection(BaseModel):
     note: Optional[str] = None
 
 
+class TopiChatTurn(BaseModel):
+    """Một lượt hỏi đáp trước trong cuộc chat (app gửi tối đa vài lượt gần nhất)."""
+    question: str
+    answer: str
+    lessons_read: list[str] = Field(default_factory=list)
+
+
 class TopiChatRequest(BaseModel):
     student_id: str
     grade: Optional[int] = None
@@ -95,6 +102,7 @@ class TopiChatRequest(BaseModel):
     lessons: list[TopiChatLesson] = Field(min_length=1)
     focus_lesson_id: Optional[str] = None
     corrections: list[TopiChatCorrection] = Field(default_factory=list)
+    history: list[TopiChatTurn] = Field(default_factory=list)
 
 
 class TopiChatResponse(BaseModel):

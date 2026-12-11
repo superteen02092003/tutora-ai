@@ -141,3 +141,17 @@ def test_uncited_sentence_quoting_words_must_be_proved():
     ], {"A": SEGS})
     assert s[0]["kind"] == "status" and not s[0]["missing"]
     assert s[1]["kind"] == "pupil" and s[1]["missing"] is True
+
+
+def test_codes_become_names_and_dates():
+    titles = {"H8.03": "Định lí Thalès trong tam giác (thuận, đảo); đường trung bình", "N8.07": "Phân tích đa thức thành nhân tử (đặt nhân tử chung)"}
+    out = chat.humanize("Ở H8.03 em sai 5 lượt; phân tích đa thức thành nhân tử (N8.07) ổn; buổi G8-1208 em làm tốt.",
+                        titles, {"G8-1208": "8/12"})
+    assert "H8.03" not in out and "N8.07" not in out and "G8-1208" not in out
+    assert "định lí Thalès trong tam giác" in out and "buổi 8/12" in out and "(" not in out
+
+
+def test_follow_up_keeps_previous_lesson():
+    L = [{"lesson_id": "A", "date": "2026-11-27"}, {"lesson_id": "D", "date": "2026-12-08"}]
+    assert chat.resolve_lessons("vậy em có mắc lỗi gì không", L, previous=["D"]) == ["D"]
+    assert chat.resolve_lessons("còn buổi đầu thì sao", L, previous=["D"]) == ["A"]

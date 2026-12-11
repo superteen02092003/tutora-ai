@@ -44,6 +44,8 @@ Quy tắc:
 - Bản ghi cho thấy kỹ năng không có trong hồ sơ: gọi đúng mã theo BẢN ĐỒ KỸ NĂNG và nói Topi chưa ghi kỹ năng này.
 - Không có trong nguồn: một ý "note" nói "hồ sơ và bản ghi không cho thấy điều này". Không đoán.
 - Tiếng Việt, xưng "bạn" với gia sư, gọi học sinh là "em". Không nêu tên người. Câu trả lời chỉ cho gia sư.
+- KHÔNG viết mã kỹ năng (H8.03, N7.04…) hay mã buổi: gọi kỹ năng bằng tên ngắn dễ hiểu ("định lí Thalès", "phân tích đa thức thành nhân tử") và gọi buổi bằng ngày ("buổi 8/12").
+- Có thể có CÁC LƯỢT HỎI ĐÁP TRƯỚC trong cuộc chat: câu hỏi mới nối tiếp câu trước ("vậy…", "còn…", "buổi đó…") thì hiểu theo câu trước, kể cả buổi đang nói tới.
 Không viết mã lượt (#n) trong câu; mã lượt chỉ để trong "turns".
 Trả về JSON: {"sentences": [{"text": "câu", "kind": "pupil|tutor|count|status|note", "turns": [{"lesson": "mã buổi", "turn": 12}]}], "skills": ["mã"], "unsure": "điều không chắc, hoặc \\"\\""}"""
 
@@ -108,7 +110,8 @@ CITED = ("pupil", "tutor")  # ý phải có lượt trích chứng minh
 MAX_TRANSCRIPTS = 2
 
 
-def resolve_lessons(question: str, lessons: list[dict], focus: str | None = None) -> list[str]:
+def resolve_lessons(question: str, lessons: list[dict], focus: str | None = None,
+                    previous: list[str] | None = None) -> list[str]:
     """Buổi gia sư nhắc trong câu hỏi; nơi mở chat (focus) đứng đầu. Tối đa MAX_TRANSCRIPTS."""
     order = sorted(lessons, key=lambda L: L.get("date") or "")
     ids = [L["lesson_id"] for L in order]
@@ -138,7 +141,39 @@ def resolve_lessons(question: str, lessons: list[dict], focus: str | None = None
     for n in re.findall(r"buổi thứ\s*(\d+)", q):
         if 1 <= int(n) <= len(ids):
             add(ids[int(n) - 1])
+    if not out and previous:  # câu nối tiếp không nhắc buổi nào: giữ buổi của câu trước
+        for lid in previous:
+            add(lid)
     return out[:MAX_TRANSCRIPTS]
+
+
+def short_name(title: str | None) -> str:
+    t = (title or "").split(";")[0].split("(")[0].strip()
+    return t[:1].lower() + t[1:] if t else ""
+
+
+def dm(date: str | None) -> str:
+    return f"{int(date[8:10])}/{int(date[5:7])}" if date and len(date) >= 10 else ""
+
+
+def humanize(text: str, titles: dict[str, str], dates: dict[str, str]) -> str:
+    """Mã kỹ năng → tên ngắn; mã buổi → ngày. Gia sư không đọc mã (Khanh, 2026-12-11)."""
+    code = r"[A-Z]\d{1,2}\.\d{2}"
+    text = re.sub(rf"\s*\((?:{code})(?:\s*[,/;và]+\s*{code})*\)", "", text)  # "(N8.07)", "(T6.01, T8.01)"
+    text = re.sub(code, lambda m: short_name(titles.get(m.group(0))) or "kỹ năng này", text)
+    for lid, d in dates.items():
+        if d:
+            text = re.sub(rf"(buổi\s+)?(?<![\w-]){re.escape(lid)}(?![\w-])", lambda m: f"buổi {d}", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def history_text(history: list[dict] | None) -> str:
+    rows = []
+    for h in (history or [])[-3:]:
+        q, a = str(h.get("question", "")).strip(), str(h.get("answer", "")).strip()
+        if q and a:
+            rows.append(f"Gia sư: {q}\nTopi: {a}")
+    return "\n\n".join(rows)
 
 
 def transcript_text(lesson_id: str, segs: list[dict]) -> str:
@@ -240,17 +275,22 @@ def skill_titles(grade: int | None) -> dict[str, str]:
 
 async def answer(client, *, student_id: str, grade: int | None, question: str, lessons: list[dict],
                  focus_lesson_id: str | None = None, corrections: list[dict] | None = None,
-                 model: str = "gpt-6-luna") -> dict:
+                 history: list[dict] | None = None, model: str = "gpt-6-luna") -> dict:
     titles = skill_titles(grade)
     prof = P.build(student_id, lessons, corrections, titles)
     transcripts = {L["lesson_id"]: L.get("segments") or [] for L in lessons}
-    read = resolve_lessons(question, lessons, focus_lesson_id)
+    prev = next((h.get("lessons_read") for h in reversed(history or []) if h.get("lessons_read")), None)
+    read = resolve_lessons(question, lessons, focus_lesson_id, prev)
+    dates = {L["lesson_id"]: dm(L.get("date")) for L in lessons}
     lo = max(1, (grade or 6) - 2)
     smap = "\n".join(f"{n['id']} {n['name_vi']}" for n in skill_map.for_grade(grade) if n["grade"] >= lo)
     ctx = (f"BẢN ĐỒ KỸ NĂNG:\n{smap}\n\nHỒ SƠ HỌC SINH:\n{json.dumps(compact(prof), ensure_ascii=False)}"
            f"\n\nSỐ ĐẾM TÍNH SẴN:\n{json.dumps(counts(prof), ensure_ascii=False)}")
     for lid in read:
         ctx += f"\n\nBẢN GHI BUỔI {lid}:\n{transcript_text(lid, transcripts[lid])}"
+    past = history_text(history)
+    if past:
+        ctx += f"\n\nCÁC LƯỢT HỎI ĐÁP TRƯỚC (cũ → mới):\n{past}"
     prompt = f"{ctx}\n\nCÂU HỎI CỦA GIA SƯ: {question}"
 
     draft = await generate_json(client, model=model, feature="topi_chat", system=SYSTEM, prompt=prompt)
@@ -271,6 +311,8 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         if sentences2:
             await verify(client, model, sentences2, transcripts)
             sentences, draft = sentences2, redo
+    for x in sentences:
+        x["text"] = humanize(x["text"], titles, dates)
     dropped = bad(sentences)
     kept = [x for x in sentences if x not in dropped]
     if not kept:

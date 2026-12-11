@@ -41,6 +41,7 @@ async def topi_chat(body: TopiChatRequest, gemini=Depends(get_gemini_client)) ->
             lessons=[{**L.model_dump(), "segments": [x.model_dump() for x in L.segments]} for L in body.lessons],
             focus_lesson_id=body.focus_lesson_id,
             corrections=[c.model_dump() for c in body.corrections],
+            history=[h.model_dump() for h in body.history],
             model=s.topi_chat_model,
         )
     except Exception as e:
