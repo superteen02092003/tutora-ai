@@ -104,3 +104,10 @@ class TopiChatResponse(BaseModel):
     unsure: str = ""
     citation_check: dict[str, Any] = Field(default_factory=dict)
     model: str
+
+
+class TopiRunV2Request(BaseModel):
+    """Topi v2 trên một buổi: trả nguyên kết quả v2 (map, chains, plan...) để backend lưu và chat dùng."""
+    lesson_id: str
+    grade: Optional[int] = None
+    transcript: Transcript

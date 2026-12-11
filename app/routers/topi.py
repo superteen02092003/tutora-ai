@@ -9,8 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from ..core.config import get_settings
 from ..core.dependencies import get_gemini_client
-from ..models.topi import TopiChatRequest, TopiChatResponse, TopiRunRequest, TopiRunResponse
-from ..services.topi import chat, pipeline
+from ..models.topi import TopiChatRequest, TopiChatResponse, TopiRunRequest, TopiRunResponse, TopiRunV2Request
+from ..services.topi import chat, pipeline, v2_lean
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +41,24 @@ async def topi_chat(body: TopiChatRequest, gemini=Depends(get_gemini_client)) ->
             lessons=[{**L.model_dump(), "segments": [x.model_dump() for x in L.segments]} for L in body.lessons],
             focus_lesson_id=body.focus_lesson_id,
             corrections=[c.model_dump() for c in body.corrections],
-            model=getattr(s, "topi_chat_model", None) or "gpt-6-luna",
+            model=s.topi_chat_model,
         )
     except Exception as e:
         logger.exception("topi/chat thất bại (student=%s)", body.student_id)
         raise HTTPException(status_code=502, detail=f"Topi chat thất bại: {e}")
     return TopiChatResponse(**out)
+
+
+@router.post("/run-v2")
+async def run_v2(body: TopiRunV2Request, gemini=Depends(get_gemini_client)) -> dict:
+    """Topi v2 (r12e) trên một buổi. Backend lưu nguyên văn vào recorder.topi_run (version v2-…);
+    /chat dựng hồ sơ học sinh từ các kết quả này. Chạy ngầm: gia sư chưa thấy kết quả."""
+    segs = [x.model_dump() for x in body.transcript.segments]
+    if not segs:
+        raise HTTPException(status_code=400, detail="Transcript không có đoạn nào")
+    try:
+        out = await v2_lean.run(gemini, segs, body.grade, model=get_settings().topi_v2_model)
+    except Exception as e:
+        logger.exception("topi/run-v2 thất bại (lesson=%s)", body.lesson_id)
+        raise HTTPException(status_code=502, detail=f"Topi v2 thất bại: {e}")
+    return {"lesson_id": body.lesson_id, **out}
