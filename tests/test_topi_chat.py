@@ -66,40 +66,78 @@ def test_counts_are_precomputed():
     assert c["by_skill"]["H8.03"]["total"]["unfinished"] == 1
 
 
-def test_citations_fixed_dropped_and_marked():
-    cites = [
-        {"lesson": "A", "t": "0:00:33", "quote": "ad bằng năm phần tám nhân ba"},
-        {"lesson": "A", "t": "1:00:00", "quote": "dc bằng hai phẩy năm"},       # giờ sai → sửa
-        {"lesson": "A", "t": "0:00:12", "quote": "tutor_asked: x; quote: ec"},  # gộp → tách; lời ngắn
-        {"lesson": "A", "t": "0:00:12", "quote": "câu không có"},               # bỏ
-    ]
-    kept, st = chat.check_citations(cites, {"A": SEGS})
-    assert (st["ok"], st["time_fixed"], st["dropped"], st["uncertain"]) == (2, 1, 1, 1)
-    assert kept[1]["t"] == "0:00:40" and kept[1]["t_was"] == "1:00:00"
-    short = kept[2]
-    assert short["quote"] == "ec" and short["uncertain"] is True
-    assert short["tutor_asked"] == "tỉ số nào bằng nhau em"  # lấy từ bản ghi, không từ mô hình
+def test_resolve_lessons_from_question():
+    L = [{"lesson_id": i, "date": d} for i, d in
+         [("A", "2026-11-27"), ("B", "2026-11-28"), ("C", "2026-12-01"), ("D", "2026-12-04")]]
+    assert chat.resolve_lessons("Buổi 4/12 em sai gì?", L) == ["D"]
+    assert chat.resolve_lessons("so với ngày 27 tháng 11", L, focus="C") == ["C", "A"]
+    assert chat.resolve_lessons("buổi gần nhất thế nào", L) == ["D"]
+    assert chat.resolve_lessons("buổi đầu tiên em ra sao", L) == ["A"]
+    assert chat.resolve_lessons("buổi thứ 2", L) == ["B"]
+    assert chat.resolve_lessons("buổi trước em có hiểu không", L, focus="C") == ["C", "B"]
+    assert chat.resolve_lessons("em tiến bộ thế nào", L) == []
+    assert chat.resolve_lessons("qua các buổi vừa rồi em thế nào", L) == []
+    assert chat.resolve_lessons("hôm nay em có mệt không", L, focus="B") == ["B"]
+    assert len(chat.resolve_lessons("1/12, 4/12 và 27/11", L)) == 2
 
 
-def test_answer_with_fake_model(monkeypatch):
-    seen = {}
+def test_turns_resolved_from_ids_not_copied_words():
+    s = chat.resolve_turns([
+        {"text": "Em nói EC (có thể nghe nhầm).", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]},
+        {"text": "Em lập đúng AD.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 99}]},  # mã không có
+        {"text": "Buổi này có 5 lỗi.", "kind": "count", "turns": [{"lesson": "A", "turn": 4}]},
+    ], {"A": SEGS})
+    assert s[0]["turns"][0]["quote"] == "ec" and s[0]["turns"][0]["uncertain"] is True
+    assert "nghe nhầm" in s[0]["text"]
+    assert s[0]["turns"][0]["tutor_asked"] == "tỉ số nào bằng nhau em"  # lượt gia sư ngay trước
+    assert s[1]["missing"] is True
+    assert s[2]["turns"] == []  # ý đếm số không mang trích dẫn
+
+
+def test_unsupported_claim_is_rewritten_then_dropped(monkeypatch):
+    calls = {"answer": 0}
 
     async def fake(client, *, model, feature, system, prompt, **kw):
-        seen["prompt"] = prompt
-        return {"answer": "Em còn nhầm cạnh.", "skills": ["H8.03"], "unsure": "",
-                "citations": [{"lesson": "A", "t": "0:00:12", "quote": "ec"}]}
+        if feature == "topi_chat_verify":
+            # ý nói về lượt #1 bị chấm "no" ở cả hai vòng; ý về lượt #4 đúng
+            verdicts = []
+            for i, line in enumerate(l for l in prompt.splitlines() if l.startswith("Ý ")):
+                n = int(line.split()[1].rstrip(":"))
+                verdicts.append({"i": n, "supported": "no" if "BA" in line else "yes", "why": "x"})
+            return {"verdicts": verdicts}
+        calls["answer"] += 1
+        return {"sentences": [
+            {"text": "Em nói EC thay vì BA.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]},
+            {"text": "Em lập đúng AD bằng năm phần tám nhân ba.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 4}]},
+            {"text": "Buổi này có 1 lượt sai.", "kind": "count"},
+        ], "skills": ["H8.03"], "unsure": ""}
 
     monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
-    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Em sai gì?",
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
                                   lessons=[{"lesson_id": "A", "date": "2026-12-01", "topi": _topi(),
-                                            "segments": SEGS}], focus_lesson_id="A"))
-    assert out["citations"][0]["uncertain"] is True
-    assert "SỐ ĐẾM TÍNH SẴN" in seen["prompt"] and "BẢN GHI BUỔI A" in seen["prompt"]
-    assert "H8.03" in seen["prompt"]
+                                            "segments": SEGS}]))
+    assert calls["answer"] == 2  # viết lại một lần
+    assert out["lessons_read"] == ["A"]
+    assert "EC" not in out["answer"] and "AD" in out["answer"]  # ý chưa chứng minh bị bỏ
+    assert out["citation_check"]["dropped"] == 1 and out["citation_check"]["retried"] is True
+    assert [c["turn"] for c in out["citations"]] == [4]
 
 
-def test_short_quote_matches_whole_words_and_nearest_time():
-    segs = [_seg(5, "tutor", "bông hoa này"), _seg(50, "tutor", "gọi tên tam giác"), _seg(52, "student", "oa"),
-            _seg(58, "tutor", "oa à")]
-    kept, st = chat.check_citations([{"lesson": "A", "t": "0:00:53", "quote": "oa"}], {"A": segs})
-    assert kept[0]["t"] == "0:00:52" and kept[0]["speaker"] == "student" and kept[0]["uncertain"] is True
+def test_tutor_claims_need_turns_and_ids_never_shown():
+    s = chat.resolve_turns([
+        {"text": "Ở #2 bạn nói sai rồi.", "kind": "tutor", "turns": [{"lesson": "A", "turn": 2}]},
+        {"text": "Bạn giải thích nhầm cạnh.", "kind": "tutor"},
+        {"text": "Em nói EC.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]},
+    ], {"A": SEGS})
+    assert "#" not in s[0]["text"] and s[0]["turns"][0]["speaker"] == "tutor"
+    assert s[1]["missing"] is True
+    assert s[2]["text"].endswith("(bản ghi máy, lời ngắn nên có thể nghe nhầm).")
+
+
+def test_uncited_sentence_quoting_words_must_be_proved():
+    s = chat.resolve_turns([
+        {"text": "H8.03 ở trạng thái “chưa tiến bộ”.", "kind": "status"},
+        {"text": "Em có nói “nhân hai lăm”.", "kind": "note"},
+    ], {"A": SEGS})
+    assert s[0]["kind"] == "status" and not s[0]["missing"]
+    assert s[1]["kind"] == "pupil" and s[1]["missing"] is True
