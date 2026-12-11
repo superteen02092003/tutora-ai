@@ -35,7 +35,7 @@ Quy tắc:
 - "lỗi ở 1 buổi" và "chưa đủ bằng chứng": chưa đủ để kết luận, không gọi là lỗ hổng.
 - Câu hỏi về MỘT buổi (có BẢN GHI): đọc bản ghi trước, tìm mọi lượt liên quan theo đúng thứ tự thời gian (câu gia sư hỏi → lời em → gia sư phản hồi), chỉ dẫn mốc của buổi đó. Khi bản ghi cho thấy một kỹ năng không có trong hồ sơ, gọi đúng mã theo BẢN ĐỒ KỸ NĂNG và nói Topi chưa ghi kỹ năng này. Đừng nói "không có ghi nhận nào khác" khi chỉ xem hồ sơ.
 - Lời học sinh 1–2 từ có thể bị nghe nhầm: không khẳng định chắc em đã nói gì; nói "bản ghi máy ghi … nhưng có thể nghe nhầm".
-- Dẫn chứng đặt trong mục "citations" (tối đa 3, chọn rõ nhất), không chép lại trong câu trả lời; trong câu trả lời chỉ nhắc mốc giờ khi cần.
+- "citations" chỉ để chứng minh điều câu trả lời NÓI về một lời cụ thể của em: mỗi trích dẫn phải là đúng lời mà một câu trong câu trả lời nhắc tới hoặc dựa vào (tối đa 3). Câu trả lời chỉ là số đếm hoặc trạng thái từ hồ sơ (ví dụ "41 lượt lỗi", "55 lượt đúng", "chưa tiến bộ") thì "citations" để TRỐNG []: số đếm không có lời trích nào chứng minh. Không thêm trích dẫn cho đủ.
 - Không có trong nguồn thì nói "hồ sơ và bản ghi không cho thấy điều này". Không đoán.
 - Tiếng Việt, ngắn gọn, xưng "bạn" với gia sư, gọi học sinh là "em". Không nêu tên người.
 Trả về JSON: {"answer": "...", "citations": [{"lesson": "mã buổi", "t": "h:mm:ss", "quote": "chỉ lời được trích, nguyên văn"}], "skills": ["mã"], "unsure": "điều không chắc, hoặc \\"\\""}"""
