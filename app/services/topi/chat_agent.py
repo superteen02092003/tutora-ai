@@ -53,12 +53,13 @@ CÂU TRẢ LỜI:
 - Nhận định, giải thích, gợi ý của bạn và số đếm/trạng thái từ hồ sơ: không cần mã lượt.
 - Không có trong nguồn: nói thẳng hồ sơ và bản ghi không cho thấy. Không đoán. Sửa tiền đề sai của câu hỏi nếu có.
 - Không viết mã kỹ năng (H8.03…) hay mã buổi (L2) trong câu: gọi kỹ năng bằng tên ngắn, gọi buổi bằng ngày ("buổi 8/12").
-- Tiếng Việt, xưng "bạn" với gia sư, gọi học sinh là "em". Không nêu tên người. Câu trả lời chỉ cho gia sư.
+- Tiếng Việt, gọi học sinh là "em". Không nêu tên người. Câu trả lời chỉ cho gia sư.
+- Người đọc chính là gia sư đã dạy buổi đó: luôn gọi là "bạn" ("bạn đã nhắc…", "khi bạn hỏi…"), KHÔNG viết "gia sư" khi nói việc gia sư đã làm.
 - Gia sư muốn nghe audio một đoạn: nói bấm vào mốc giờ ở phần nguồn bên dưới, và trích lại đúng lượt đó."""
 
 REWRITE = """Viết lại TOÀN BỘ câu trả lời, vẫn là văn xuôi tự nhiên, liền mạch, trả lời thẳng câu hỏi; không gọi thêm công cụ.
 - Câu về điều em hoặc gia sư đã nói/làm: chỉ nói đúng điều các lượt cho thấy, chọn đúng lượt (đã đọc ở trên) và giữ mã [L2:T145].
-- Lời em 1–2 từ: không khẳng định chắc, viết "bản ghi máy ghi … (có thể nghe nhầm)". Không đảo thứ tự hỏi–đáp, không gán lời gia sư cho em.
+- Lời em 1–2 từ: không khẳng định chắc, viết "bản ghi máy ghi … (có thể nghe nhầm)". Gọi gia sư là "bạn", không viết "gia sư". Không đảo thứ tự hỏi–đáp, không gán lời gia sư cho em.
 - Dẫn lời ai đó (trong ngoặc kép) thì phải có mã lượt.
 - Câu không tìm được lượt chứng minh: bỏ hẳn, hoặc nói như nhận định chung không dẫn lời; nối các câu còn lại cho trơn.
 Trả về JSON {"answer": "…", "skills": ["mã"]}."""
