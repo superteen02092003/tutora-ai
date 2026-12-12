@@ -270,12 +270,19 @@ def resolve_turns(sentences: list[dict], transcripts: dict[str, list[dict]]) -> 
     return out
 
 
+def to_check(sentences: list[dict], only: set[int] | None = None) -> list[int]:
+    """Vị trí (trong sentences) của các ý gửi đi kiểm tra, theo thứ tự gửi."""
+    return [i for i, x in enumerate(sentences)
+            if x["kind"] in CITED and not x["missing"] and (only is None or i in only)]
+
+
 def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]], only: set[int] | None = None) -> str:
+    """Các ý đánh số 0, 1, 2… theo thứ tự gửi, không theo vị trí trong câu trả lời: mô hình kiểm tra hay tự
+    đánh lại từ 0, nên số khác thứ tự làm kết quả gắn nhầm câu (thấy 2026-12-12: "Ý 1" được trả về là i=0)."""
     parts = []
-    for i, x in enumerate(sentences):
-        if x["kind"] not in CITED or x["missing"] or (only is not None and i not in only):
-            continue
-        lines = [f"Ý {i}: {x['text']}"]
+    for k, i in enumerate(to_check(sentences, only)):
+        x = sentences[i]
+        lines = [f"Ý {k}: {x['text']}"]
         for t in x["turns"]:
             segs = transcripts[t["lesson"]]
             lo, hi = max(0, t["turn"] - TURN_WINDOW), min(len(segs), t["turn"] + TURN_WINDOW + 1)
@@ -302,13 +309,15 @@ async def verify(client, model: str, sentences: list[dict], transcripts: dict[st
         if not block:
             break
         calls += 1
+        sent = to_check(sentences, todo)
         res = await generate_json(client, model=model, feature="topi_chat_verify", system=VERIFY, prompt=block)
         for v in (res or {}).get("verdicts", []) if isinstance(res, dict) else []:
             try:
-                i = int(v.get("i"))
+                k = int(v.get("i"))
             except (TypeError, ValueError):
                 continue
-            if 0 <= i < len(sentences) and sentences[i]["kind"] in CITED and (todo is None or i in todo):
+            if 0 <= k < len(sent):
+                i = sent[k]
                 sentences[i]["supported"] = v.get("supported") if v.get("supported") in ("yes", "partly", "no") else "no"
                 sentences[i]["why"] = v.get("why", "")
         todo = {i for i, x in enumerate(sentences) if x["kind"] in CITED and not x["missing"] and "supported" not in x}
