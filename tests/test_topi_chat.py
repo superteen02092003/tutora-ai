@@ -245,7 +245,8 @@ def test_agent_mode_reads_with_tools_then_verifies(monkeypatch):
     out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
                                   lessons=_agent_lessons(), read_mode="agent"))
     assert set(out) >= {"answer", "citations", "lessons_read", "reading", "sentences", "citation_check"}
-    assert out["reading"]["mode"] == "agent" and out["reading"]["calls"] == 3  # 2 bước + verify
+    assert out["reading"]["mode"] == "agent" and out["reading"]["calls"] == 5  # 2 bước + verify + viết lại + verify
+    assert out["citation_check"]["retried"] is True
     assert [x["tool"] for x in out["reading"]["tools"]] == ["search_lesson", "read_turns"]
     assert out["lessons_read"] == ["LESSON-A"]
     a = out["answer"]
@@ -272,3 +273,26 @@ def test_agent_must_answer_on_the_last_step(monkeypatch):
                                   lessons=_agent_lessons(), read_mode="agent"))
     assert n["agent"] == chat_agent.MAX_STEPS and out["answer"].startswith("Hồ sơ")
     assert out["citation_check"]["pupil_claims"] == 0 and out["reading"]["calls"] == chat_agent.MAX_STEPS
+
+
+def test_agent_rewrite_fixes_unproved_claims(monkeypatch):
+    seen = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        seen.append(feature)
+        if feature == "topi_chat_verify":
+            return {"verdicts": [{"i": int(l.split()[1].rstrip(":")), "supported": "no" if "chắc chắn" in l else "yes",
+                                  "why": "lời 1 từ"} for l in prompt.splitlines() if l.startswith("Ý ")]}
+        if "BƯỚC KIỂM TRA" in prompt:
+            assert "lời 1 từ" in prompt and "Em nói chắc chắn EC" in prompt  # lý do và bản nháp quay về mô hình
+            return {"answer": "Bản ghi máy ghi em đáp EC (có thể nghe nhầm) [L1:T1]. Bạn nên hỏi lại em tỉ số."}
+        return {"answer": "Em nói chắc chắn EC [L1:T1]. Bạn nên hỏi lại em tỉ số."}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
+                                  lessons=_agent_lessons(), read_mode="agent"))
+    c = out["citation_check"]
+    assert seen == ["topi_chat_agent", "topi_chat_verify", "topi_chat_agent", "topi_chat_verify"]
+    assert c["retried"] is True and c["first_pass"] == {"pupil_claims": 1, "supported": 0}
+    assert (c["pupil_claims"], c["supported"], c["dropped"]) == (1, 1, 0)
+    assert out["answer"].startswith("Bản ghi máy ghi em đáp EC") and [x["turn"] for x in out["citations"]] == [1]

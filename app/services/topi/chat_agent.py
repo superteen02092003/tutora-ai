@@ -5,7 +5,8 @@ Khác chế độ "problems" (đường ống cố định: code chọn buổi �
   MAX_STEPS bước; mỗi bước gọi được tối đa MAX_ACTIONS công cụ cùng lúc;
 - câu trả lời là văn xuôi, ngắn theo câu hỏi; luật cứng duy nhất: điều học sinh hay gia sư đã nói/làm phải gắn
   mã lượt [L2:T145]; nhận định và gợi ý của Topi không cần;
-- code tách câu, gắn lượt, rồi dùng lại bước VERIFY của chat.py: "partly" giữ lại với "(chưa chắc)", "no" bị bỏ.
+- code tách câu, gắn lượt, rồi dùng lại bước VERIFY của chat.py; câu chưa được chứng minh thì mô hình viết lại
+  cả câu trả lời một lần (REWRITE, như chế độ problems) và kiểm lại; sau đó "partly" giữ với "(chưa chắc)", "no" bị bỏ.
 
 Vòng lặp dùng JSON "actions / answer" qua generate_json (không dùng tool calling của API): llm.py chưa có
 tool calling, và cách này chạy được cả OpenAI lẫn Gemini, đo token như mọi lời gọi khác.
@@ -53,6 +54,13 @@ CÂU TRẢ LỜI:
 - Không viết mã kỹ năng (H8.03…) hay mã buổi (L2) trong câu: gọi kỹ năng bằng tên ngắn, gọi buổi bằng ngày ("buổi 8/12").
 - Tiếng Việt, xưng "bạn" với gia sư, gọi học sinh là "em". Không nêu tên người. Câu trả lời chỉ cho gia sư.
 - Gia sư muốn nghe audio một đoạn: nói bấm vào mốc giờ ở phần nguồn bên dưới, và trích lại đúng lượt đó."""
+
+REWRITE = """Viết lại TOÀN BỘ câu trả lời, vẫn là văn xuôi tự nhiên, liền mạch, trả lời thẳng câu hỏi; không gọi thêm công cụ.
+- Câu về điều em hoặc gia sư đã nói/làm: chỉ nói đúng điều các lượt cho thấy, chọn đúng lượt (đã đọc ở trên) và giữ mã [L2:T145].
+- Lời em 1–2 từ: không khẳng định chắc, viết "bản ghi máy ghi … (có thể nghe nhầm)". Không đảo thứ tự hỏi–đáp, không gán lời gia sư cho em.
+- Dẫn lời ai đó (trong ngoặc kép) thì phải có mã lượt.
+- Câu không tìm được lượt chứng minh: bỏ hẳn, hoặc nói như nhận định chung không dẫn lời; nối các câu còn lại cho trơn.
+Trả về JSON {"answer": "…", "skills": ["mã"]}."""
 
 # Mã lượt: [L2:T145], cũng nhận [L2:T145,T150], [L2:T145-T147], [L2:T145; L3:T9] (mô hình viết cả các dạng này).
 _ONE = r"\[\s*L\d+\s*:\s*T?\s*\d+(?:\s*(?:[,;–-]|và)\s*(?:L\d+\s*:\s*)?T?\s*\d+)*\s*\]"
@@ -289,15 +297,36 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                          + "\n\nHết bước: trả về {\"answer\": …} ngay, chỉ từ các nguồn đã đọc.")
         final, text = res, str(res.get("answer") or "").strip()
 
-    sentences = to_sentences(text, tools.alias, transcripts)
-    block = C.verify_block(sentences, transcripts)
-    t0 = time.monotonic()
-    await C.verify(client, model, sentences, transcripts)
-    if block:
-        usage["calls"] += 1
-        usage["prompt_chars"] += len(C.VERIFY) + len(block)
-        steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
-                      "tokens_est": (len(C.VERIFY) + len(block)) // 4})
+    async def check(answer_text: str) -> list[dict]:
+        out = to_sentences(answer_text, tools.alias, transcripts)
+        block = C.verify_block(out, transcripts)
+        t0 = time.monotonic()
+        await C.verify(client, model, out, transcripts)
+        if block:
+            usage["calls"] += 1
+            usage["prompt_chars"] += len(C.VERIFY) + len(block)
+            steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
+                          "tokens_est": (len(C.VERIFY) + len(block)) // 4})
+        return out
+
+    sentences = await check(text)
+    first = {"pupil_claims": sum(1 for x in sentences if x["kind"] in C.CITED),
+             "supported": sum(1 for x in sentences if x["kind"] in C.CITED and x.get("supported") == "yes")}
+    retried = False
+    if C.bad(sentences):  # viết lại một lần, như chế độ problems: bỏ ý không chứng minh được mà câu văn vẫn liền
+        retried = True
+        fb = "\n".join(f"- \"{x['text']}\" ({'không có mã lượt' if x['missing'] else x.get('supported')}): "
+                       f"{x.get('why', '')}" for x in C.bad(sentences))
+        res = await call("topi_chat_agent", system,
+                         head + "\n\nCÁC BƯỚC ĐÃ LÀM:\n" + "\n\n".join(log_rows)
+                         + f"\n\nBẢN NHÁP:\n{text}\n\nBƯỚC KIỂM TRA thấy các câu sau CHƯA được lượt trích chứng minh:\n{fb}\n\n"
+                         + REWRITE)
+        text2 = str(res.get("answer") or "").strip()
+        if text2:
+            sentences2 = await check(text2)
+            if sentences2:
+                sentences, text = sentences2, text2
+                final = {**final, **{k: v for k, v in res.items() if k == "skills"}}
 
     dates_alias = {**tools.dates, **{a: tools.dates[lid] for a, lid in tools.alias.items()}}
     kept, dropped, unsure = [], [], []
@@ -337,7 +366,7 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                     "tools": [{"step": a["step"], "tool": a["tool"], "args": a["args"]} for a in actions_done]},
         "citation_check": {"pupil_claims": len(pupil), "supported": sum(1 for x in pupil if x.get("supported") == "yes"),
                            "dropped": len(dropped), "dropped_items": [{"text": x["text"], "why": x.get("why")} for x in dropped],
-                           "unsure_kept": len(unsure), "retried": False,
+                           "unsure_kept": len(unsure), "retried": retried, "first_pass": first,
                            "uncertain": sum(1 for c in citations if c.get("uncertain"))},
         "model": model,
     }
