@@ -15,12 +15,16 @@ Câu trả lời chỉ cho gia sư, không gửi phụ huynh.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 from typing import Any
 
 from . import profile as P
 from . import skill_map
 from .llm import generate_json
+
+log = logging.getLogger("uvicorn.error")  # hiện cùng log của uvicorn
 
 STATUS_VI = {"improving": "đang tiến bộ", "not_yet": "chưa tiến bộ", "once": "lỗi ở 1 buổi",
              "no_errors": "chưa thấy lỗi", "unclear": "chưa đủ bằng chứng"}
@@ -347,11 +351,16 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
     read = resolve_lessons(question, lessons, focus_lesson_id, prev, main_skills)
     dates = {L["lesson_id"]: dm(L.get("date")) for L in lessons}
     usage = {"calls": 0, "prompt_chars": 0}
+    steps: list[dict] = []  # thời gian từng lượt gọi mô hình, để biết câu trả lời chậm ở đâu
+    t_start = time.monotonic()
 
     async def call(feature: str, system: str, prompt: str):
         usage["calls"] += 1
         usage["prompt_chars"] += len(system) + len(prompt)
+        t0 = time.monotonic()
         res = await generate_json(client, model=model, feature=feature, system=system, prompt=prompt)
+        steps.append({"step": feature, "sec": round(time.monotonic() - t0, 1),
+                      "tokens_est": (len(system) + len(prompt)) // 4})
         return res if isinstance(res, dict) else {}
 
     lo = max(1, (grade or 6) - 2)
@@ -409,7 +418,11 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         if block:
             usage["calls"] += 1
             usage["prompt_chars"] += len(VERIFY) + len(block)
+        t0 = time.monotonic()
         await verify(client, model, sentences, transcripts)
+        if block:
+            steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
+                          "tokens_est": (len(VERIFY) + len(block)) // 4})
 
     mode, fell_back, pick_info = ("full" if read_mode == "full" or not read else "problems"), False, None
     if mode == "problems":
@@ -435,6 +448,9 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                 seen.add(key)
                 citations.append({**t, "sentence": i})
     pupil = [x for x in sentences if x["kind"] in CITED]
+    total = round(time.monotonic() - t_start, 1)
+    log.info("topi chat %.1fs mode=%s fell_back=%s read=%d steps=%s", total, mode, fell_back, len(read),
+             " ".join(f"{x['step']}:{x['sec']}s/{x['tokens_est'] // 1000}k" for x in steps))
     return {
         "answer": " ".join(x["text"] for x in kept),
         "sentences": kept,
@@ -444,7 +460,8 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         "lessons_read": read,
         "reading": {"mode": mode, "fell_back": fell_back, "picked": (pick_info or {}).get("picked", []),
                     "whole_lesson": (pick_info or {}).get("whole_lesson", False),
-                    "calls": usage["calls"], "prompt_tokens_est": usage["prompt_chars"] // 4},
+                    "calls": usage["calls"], "prompt_tokens_est": usage["prompt_chars"] // 4,
+                    "seconds": total, "steps": steps},
         "citation_check": {"pupil_claims": len(pupil), "supported": sum(1 for x in pupil if x.get("supported") == "yes"),
                            "dropped": len(dropped), "dropped_items": [{"text": x["text"], "why": x.get("why")} for x in dropped],
                            "retried": retried, "uncertain": sum(1 for c in citations if c.get("uncertain"))},
