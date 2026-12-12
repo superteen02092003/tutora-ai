@@ -47,7 +47,8 @@ CÁCH LÀM:
 - Bản ghi do máy chép: có thể nghe nhầm, nhất là lời 1–2 từ. GS = gia sư, HS = học sinh. Câu gia sư hỏi đứng TRƯỚC lời em đáp.
 
 CÂU TRẢ LỜI:
-- Văn xuôi tự nhiên như đồng nghiệp nhắn tin, dài vừa với câu hỏi (thường 2–5 câu, tối đa khoảng 120 từ). Không tiêu đề, không bảng.
+- Lời tự nhiên như đồng nghiệp nhắn tin, dài vừa với câu hỏi.
+- Trình bày dễ đọc trên điện thoại, xuống dòng bằng \\n. Câu hỏi hẹp (một chỗ, một con số): 1–3 câu liền, không gạch đầu dòng. Câu hỏi rộng (cả buổi, nhiều vấn đề, tiến bộ): câu đầu trả lời thẳng; rồi mỗi ý một dòng bắt đầu bằng "• ", mỗi ý 1–2 câu ngắn; có thể nhóm ý dưới một dòng ngắn kết thúc bằng dấu hai chấm (ví dụ "Em còn vướng:"); để một dòng trống giữa các nhóm; cuối cùng một dòng gợi ý cho buổi sau nếu hợp. Không dùng markdown (**, #), không bảng. Tối đa khoảng 150 từ; chỉ những điều quan trọng nhất, không đọc lại cả hồ sơ.
 - LUẬT CỨNG: mỗi câu nói học sinh hoặc gia sư ĐÃ nói/làm/sai gì ở một chỗ cụ thể phải kèm mã lượt chứng minh, đặt trước dấu chấm, ví dụ: "Em nêu sai tỉ số [L2:T145]." (tối đa 3 mã một câu, chỉ mã bạn đã đọc). Chỉ nói đúng điều các lượt đó cho thấy. Lời em 1–2 từ: nói "bản ghi máy ghi … (có thể nghe nhầm)".
 - Nhận định, giải thích, gợi ý của bạn và số đếm/trạng thái từ hồ sơ: không cần mã lượt.
 - Không có trong nguồn: nói thẳng hồ sơ và bản ghi không cho thấy. Không đoán. Sửa tiền đề sai của câu hỏi nếu có.
@@ -110,25 +111,43 @@ def search(segs: list[dict], query: str, limit: int = MAX_HITS) -> list[dict]:
              "text": segs[i].get("text", "")[:SNIP]} for _, i in best]
 
 
-def split_sentences(text: str) -> list[str]:
-    """Tách văn xuôi thành câu; mã lượt đứng sau dấu chấm được gắn về câu trước."""
-    parts = [p for p in re.split(r"(?<=[.!?…])\s+|\n+", (text or "").strip()) if p.strip()]
-    out: list[str] = []
-    for p in parts:
+def clean_markdown(text: str) -> str:
+    """App hiện chữ thường, không đọc markdown: bỏ **, __, #; '- ' / '* ' đầu dòng thành '• '."""
+    text = re.sub(r"\*\*|__", "", text or "")
+    text = re.sub(r"(?m)^[ \t]*#+[ \t]*", "", text)
+    return re.sub(r"(?m)^[ \t]*[-*][ \t]+", "• ", text)
+
+
+def split_with_breaks(text: str) -> list[tuple[str, str]]:
+    """Tách thành câu, giữ chỗ ngắt sau mỗi câu (" ", "\\n" hoặc "\\n\\n") để nối lại đúng bố cục;
+    mã lượt đứng sau dấu chấm được gắn về câu trước."""
+    pieces = re.split(r"((?<=[.!?…])[ \t]+|[ \t]*\n[ \t\n]*)", clean_markdown(text).strip())
+    out: list[list[str]] = []
+    for i in range(0, len(pieces), 2):
+        p = pieces[i]
+        raw = pieces[i + 1] if i + 1 < len(pieces) else ""
+        sep = "\n\n" if raw.count("\n") >= 2 else "\n" if "\n" in raw else " "
         lead = re.match(r"^\s*(" + MARKS.pattern + r")\s*[.!?]?\s*", p)
         if lead and out:
-            out[-1] = out[-1].rstrip() + " " + lead.group(1)
+            out[-1][0] = out[-1][0].rstrip() + " " + lead.group(1)
             p = p[lead.end():]
         if p.strip():
-            out.append(p.strip())
-    return out
+            out.append([p.strip(), sep])
+        elif out and len(sep) > len(out[-1][1]):
+            out[-1][1] = sep
+    return [(a, b) for a, b in out]
+
+
+def split_sentences(text: str) -> list[str]:
+    return [t for t, _ in split_with_breaks(text)]
 
 
 def to_sentences(answer: str, alias: dict[str, str], transcripts: dict[str, list[dict]]) -> list[dict]:
     """Câu có mã lượt → ý "pupil" (hoặc "tutor" khi mọi lượt trích là lời gia sư); câu không có → "note".
     resolve_turns của chat.py gắn nguyên văn, bỏ mã sai, và bắt câu dẫn lời mà không trích."""
-    raw = []
-    for s in split_sentences(answer):
+    raw, seps = [], []
+    for s, sep in split_with_breaks(answer):
+        seps.append(sep)
         turns = [{"lesson": alias.get(a, a), "turn": n} for m in MARK.findall(s) for a, n in parse_mark(m)][:3]
         text = MARKS.sub("", s)
         text = re.sub(r"\s+([.,;!?])", r"\1", text).strip()
@@ -138,7 +157,10 @@ def to_sentences(answer: str, alias: dict[str, str], transcripts: dict[str, list
             speakers = {s_[n].get("speaker") if 0 <= n < len(s_) else None for s_, n in segs}
             kind = "tutor" if speakers == {"tutor"} else "pupil"
         raw.append({"text": text, "kind": kind, "turns": turns})
-    return C.resolve_turns(raw, transcripts)
+    out = C.resolve_turns(raw, transcripts)  # giữ thứ tự và số câu (mọi câu đều có chữ)
+    for x, sep in zip(out, seps):
+        x["sep"] = sep
+    return out
 
 
 class Tools:
@@ -353,7 +375,7 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
     log.info("topi chat agent %.1fs steps=%d tools=%s", total, len(steps),
              " ".join(a["tool"] for a in actions_done))
     return {
-        "answer": " ".join(x["text"] for x in kept),
+        "answer": C.join_answer(sentences, kept),
         "sentences": kept,
         "citations": citations,
         "skills": final.get("skills") if isinstance(final.get("skills"), list) else [],

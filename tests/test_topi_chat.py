@@ -383,3 +383,24 @@ def test_no_whole_lesson_fallback_when_time_is_up(monkeypatch):
     out, calls = _prose_problems_run(monkeypatch, "no")
     assert out["reading"]["fell_back"] is False and out["reading"]["fallback_skipped_for_time"] is True
     assert calls == ["topi_chat_select", "topi_chat_prose", "topi_chat_verify"]  # không viết lại, không lùi
+
+
+def test_prose_keeps_line_breaks_and_bullets(monkeypatch):
+    text = ("Buổi 1/12 em làm khá, còn vướng tỉ số.\n\n**Em còn vướng:**\n- Em nói EC thay vì BA [L1:T1].\n"
+            "- Em lập đúng AD [L1:T4]. Phần DC em chưa xong [L1:T5].\n\nBuổi sau: ôn lại tỉ số.")
+    pairs = chat_agent.split_with_breaks(text)
+    assert [s for _, s in pairs] == ["\n\n", "\n", "\n", " ", "\n\n", " "]
+    assert pairs[1][0] == "Em còn vướng:" and pairs[2][0].startswith("• Em nói EC")
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        if feature == "topi_chat_verify":  # ý về EC sai, các ý khác đúng
+            return {"verdicts": [{"i": int(l.split()[1].rstrip(":")), "supported": "no" if "EC" in l else "yes", "why": "x"}
+                                 for l in prompt.splitlines() if l.startswith("Ý ")]}
+        return {"answer": text}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    monkeypatch.setattr(chat, "REWRITE_AFTER_SEC", 0)
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
+                                  lessons=_agent_lessons(), read_mode="full", style="prose"))
+    assert out["answer"] == ("Buổi 1/12 em làm khá, còn vướng tỉ số.\n\nEm còn vướng:\n"
+                             "• Em lập đúng AD. Phần DC em chưa xong.\n\nBuổi sau: ôn lại tỉ số.")

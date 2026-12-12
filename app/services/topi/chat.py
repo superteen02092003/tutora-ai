@@ -68,7 +68,8 @@ PROSE = """Bạn là Topi, trợ lý của gia sư toán. Trả lời câu hỏi
 3. Khi có bản ghi: BẢN ĐỒ KỸ NĂNG (mã và tên). Hồ sơ chỉ chứa những kỹ năng Topi đã phát hiện; bản ghi cho thấy kỹ năng khác thì nói Topi chưa ghi kỹ năng này.
 4. Có thể có lời nói của 1–2 buổi (L1, L2… là mã buổi): mỗi lượt có mã [Tn], mốc giờ, người nói (GS = gia sư, HS = học sinh). Máy chép, có thể nghe nhầm, nhất là lời ngắn. Câu gia sư hỏi đứng TRƯỚC lời em đáp.
 CÂU TRẢ LỜI:
-- Văn xuôi tự nhiên như đồng nghiệp nhắn tin, dài vừa với câu hỏi (thường 2–5 câu, tối đa khoảng 120 từ). Không tiêu đề, không bảng, không gạch đầu dòng. Chỉ 1–2 điều quan trọng nhất; không đọc lại cả hồ sơ.
+- Lời tự nhiên như đồng nghiệp nhắn tin, dài vừa với câu hỏi.
+- Trình bày dễ đọc trên điện thoại, xuống dòng bằng \\n. Câu hỏi hẹp (một chỗ, một con số): 1–3 câu liền, không gạch đầu dòng. Câu hỏi rộng (cả buổi, nhiều vấn đề, tiến bộ): câu đầu trả lời thẳng; rồi mỗi ý một dòng bắt đầu bằng "• ", mỗi ý 1–2 câu ngắn; có thể nhóm ý dưới một dòng ngắn kết thúc bằng dấu hai chấm (ví dụ "Em còn vướng:"); để một dòng trống giữa các nhóm; cuối cùng một dòng gợi ý cho buổi sau nếu hợp. Không dùng markdown (**, #), không bảng. Tối đa khoảng 150 từ; chỉ những điều quan trọng nhất, không đọc lại cả hồ sơ.
 - LUẬT CỨNG: mỗi câu nói học sinh hoặc gia sư ĐÃ nói/làm/sai gì ở một chỗ cụ thể phải kèm mã lượt chứng minh, đặt trước dấu chấm, ví dụ: "Em nêu sai tỉ số [L2:T145]." (tối đa 3 mã một câu). Chỉ nói đúng điều các lượt đó cho thấy. Lời em 1–2 từ: nói "bản ghi máy ghi … (có thể nghe nhầm)". Dẫn lời ai đó (trong ngoặc kép) thì phải có mã lượt.
 - Nhận định, giải thích, gợi ý của bạn và số đếm/trạng thái từ hồ sơ: không cần mã lượt. Dùng đúng trạng thái, không tự nâng; "lỗi ở 1 buổi" và "chưa đủ bằng chứng" không phải lỗ hổng.
 - Không có trong nguồn: nói thẳng hồ sơ và bản ghi không cho thấy. Không đoán. Sửa tiền đề sai của câu hỏi nếu có.
@@ -77,6 +78,21 @@ CÂU TRẢ LỜI:
 - Câu hỏi nối tiếp lượt hỏi đáp trước ("vậy…", "còn…", "buổi đó…") thì hiểu theo câu trước.
 - Gia sư muốn NGHE audio một đoạn: nói bấm vào mốc giờ ở phần nguồn bên dưới, và trích lại đúng lượt đó.
 Trả về JSON: {"answer": "câu trả lời", "skills": ["mã kỹ năng nói tới"]}"""
+
+
+def join_answer(sentences: list[dict], kept: list[dict]) -> str:
+    """Nối các câu giữ lại theo chỗ ngắt gốc ("sep": " ", "\\n", "\\n\\n"); câu bị bỏ chuyển chỗ xuống dòng
+    của nó cho câu giữ lại đứng trước, để bố cục không dính vào nhau."""
+    out, rank = [], {" ": 0, "\n": 1, "\n\n": 2}
+    for x in sentences:
+        sep = x.get("sep", " ")
+        if any(x is k for k in kept):
+            out.append([x["text"], sep])
+        elif out and rank.get(sep, 0) > rank.get(out[-1][1], 0):
+            out[-1][1] = sep
+    if not out:  # mọi câu bị bỏ: kept là câu báo "chưa tìm được lượt nói nào"
+        return " ".join(x["text"] for x in kept)
+    return "".join(t + sep for t, sep in out).strip()
 
 
 def lesson_aliases(lessons: list[dict]) -> dict[str, str]:
@@ -555,7 +571,7 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
     log.info("topi chat %.1fs mode=%s fell_back=%s read=%d steps=%s", total, mode, fell_back, len(read),
              " ".join(f"{x['step']}:{x['sec']}s/{x['tokens_est'] // 1000}k" for x in steps))
     return {
-        "answer": " ".join(x["text"] for x in kept),
+        "answer": join_answer(sentences, kept) if prose else " ".join(x["text"] for x in kept),
         "sentences": kept,
         "citations": citations,
         "skills": draft.get("skills") or [],
