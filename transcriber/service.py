@@ -116,6 +116,8 @@ async def lifespan(_: FastAPI):
     queue = asyncio.Queue()
     shutil.rmtree(WORK, ignore_errors=True)  # a restart leaves no audio behind
     WORK.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("WARM_DIARISER", "1") == "1" and os.environ.get("WARM_AT_START", "1") == "1":
+        asyncio.get_running_loop().run_in_executor(None, runner.DIAR.start)  # load models before the first job
     tasks = [asyncio.create_task(worker()) for _ in range(WORKERS)]
     yield
     for t in tasks:

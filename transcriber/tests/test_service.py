@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["TRANSCRIBER_TOKEN"] = "t0ken"
+os.environ["WARM_AT_START"] = "0"  # no models on the test machine
 
 import runner  # noqa: E402
 import service  # noqa: E402

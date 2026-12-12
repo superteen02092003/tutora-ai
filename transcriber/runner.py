@@ -12,6 +12,7 @@ import collections
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,58 @@ VAD = HOME / "silero_vad.onnx"
 
 class ChainError(RuntimeError):
     pass
+
+
+class WarmDiarizer:
+    """One long-lived `chain/diar_worker.py` process holding 3D-Speaker's models (about 40 s of start-up saved
+    per job, measured 2026-12-12). Started on first use or by `start()`; restarted if it dies; a lock keeps one
+    request at a time. Set WARM_DIARISER=0 to fall back to one subprocess per job."""
+
+    def __init__(self) -> None:
+        self.p: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+
+    def _spawn(self) -> None:
+        e = {**os.environ, "THREADS": THREADS, "OMP_NUM_THREADS": THREADS, "MKL_NUM_THREADS": THREADS,
+             "PYTHONPATH": str(HOME / "src/3D-Speaker"), "ASR_HOME": str(HOME)}
+        self.p = subprocess.Popen([PY, str(CHAIN / "diar_worker.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1, env=e)
+        self._read()  # the "ready" line
+
+    def _read(self) -> dict:
+        assert self.p and self.p.stdout
+        for line in self.p.stdout:
+            if line.startswith("@@RESULT "):
+                return json.loads(line[9:])
+        raise ChainError("diarisation worker stopped")
+
+    def start(self) -> None:
+        with self.lock:
+            if self.p is None or self.p.poll() is not None:
+                self._spawn()
+
+    def run(self, wav: Path, rttm: Path, speakers: int) -> dict:
+        with self.lock:
+            for attempt in (1, 2):
+                if self.p is None or self.p.poll() is not None:
+                    self._spawn()
+                try:
+                    assert self.p and self.p.stdin
+                    self.p.stdin.write(json.dumps({"wav": str(wav), "rttm": str(rttm), "speakers": speakers}) + "\n")
+                    self.p.stdin.flush()
+                    r = self._read()
+                except (BrokenPipeError, ChainError):
+                    self.p = None
+                    if attempt == 2:
+                        raise ChainError("diarisation worker died twice")
+                    continue
+                if not r.get("ok"):
+                    raise ChainError(f"diarisation: {r.get('error')}")
+                return r
+        raise ChainError("unreachable")
+
+
+DIAR = WarmDiarizer()
 
 
 def _run(cmd: list[str], log: Path, **env: str) -> None:
@@ -69,10 +122,13 @@ def run(audio: Path, work: Path, sample: Path | None = None, speakers: int = 2) 
     wav = work / "lesson.wav"
     step("decode", lambda: _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio), "-ac", "1", "-ar", "16000",
                                  str(wav)], work / "decode.log"))
-    step("diarise", lambda: _run([PY, str(HOME / "src/3D-Speaker/speakerlab/bin/infer_diarization.py"),
-                                  "--wav", str(wav), "--out_dir", str(work), "--speaker_num", str(speakers),
-                                  "--nprocs", "1", "--diable_progress_bar"], work / "diar.log"))
     rttm = work / "lesson.rttm"
+    if os.environ.get("WARM_DIARISER", "1") == "1":
+        step("diarise", lambda: DIAR.run(wav, rttm, speakers))
+    else:
+        step("diarise", lambda: _run([PY, str(HOME / "src/3D-Speaker/speakerlab/bin/infer_diarization.py"),
+                                      "--wav", str(wav), "--out_dir", str(work), "--speaker_num", str(speakers),
+                                      "--nprocs", "1", "--diable_progress_bar"], work / "diar.log"))
     if not rttm.exists() or not read_rttm(rttm):
         raise ChainError("diarisation found no speech")
 
