@@ -26,7 +26,8 @@ backend, as today; this service sees audio and raw words only.
 ## Settings
 
 `TRANSCRIBER_TOKEN` (required), `WORKERS` (1), `THREADS` (4), `RESULT_TTL_H` (24), `MAX_AUDIO_MB` (400),
-`ASR_HOME` (`/models`). One worker because a 1 h 41 min lesson peaks at 3.9 GB RAM and takes 283 s on
+`ASR_HOME` (`/models`). In `docker-compose.yml`: 3 CPUs, `THREADS=3`, 6 GB cap, so the app backend can share
+the server. One worker because a 1 h 41 min lesson peaks at 3.9 GB RAM and takes 283 s on
 Vietnix Linux 4 (4 vCPU, 8 GB), 2026-12-12; two at once would pass 7.9 GB.
 
 ## Run

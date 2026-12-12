@@ -11,4 +11,10 @@ services:
     volumes:
       - /root/asr-test:/models:ro
       - /root/.cache/modelscope:/root/.cache/modelscope
-    mem_limit: 7g
+    # Shares the server with the app backend: 3 of 4 CPUs (a 1 h 41 min lesson 308 s instead of 292 s, a web
+    # app beside it answered in 21 ms median, 62 ms worst, 2026-12-12); the memory cap keeps the backend alive if a
+    # very long lesson grows past the 4.0 GB measured.
+    mem_limit: 6g
+    cpus: 3
+    environment:
+      THREADS: "3"
