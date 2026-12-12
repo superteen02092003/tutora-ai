@@ -1,0 +1,14 @@
+# On the transcriber VPS: `docker compose up -d --build` in this folder.
+# TRANSCRIBER_TOKEN comes from ./.env on the server (never in git).
+# The port listens on 127.0.0.1 only until the backend's IP is known; then publish it and let ufw admit that IP alone.
+services:
+  transcriber:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - /root/asr-test:/models:ro
+      - /root/.cache/modelscope:/root/.cache/modelscope
+    mem_limit: 7g

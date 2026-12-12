@@ -1,0 +1,115 @@
+"""One lesson through the decided chain (decision 2026-11-28; tested 2026-12-12 on Vietnix Linux 4).
+
+decode (ffmpeg, 16 kHz mono) -> 3D-Speaker CAM++ diarisation (2 speakers) -> name the tutor
+(voice sample if given, else the label that talks most) -> Gipformer turn by turn -> quality check.
+
+Each step is a subprocess, so a crash or a memory spike in one lesson never takes the service down.
+Everything is written in `work`, which the caller deletes after the job.
+"""
+from __future__ import annotations
+
+import collections
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("ASR_HOME", "/models"))  # src/3D-Speaker, gipformer, models/sherpa, silero_vad.onnx
+CHAIN = Path(__file__).parent / "chain"
+PY = os.environ.get("PYTHON", "python")
+THREADS = os.environ.get("THREADS", "4")
+EMB = HOME / "models/sherpa/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+VAD = HOME / "silero_vad.onnx"
+
+
+class ChainError(RuntimeError):
+    pass
+
+
+def _run(cmd: list[str], log: Path, **env: str) -> None:
+    e = {**os.environ, "THREADS": THREADS, "OMP_NUM_THREADS": THREADS, "MKL_NUM_THREADS": THREADS,
+         "PYTHONPATH": str(HOME / "src/3D-Speaker"), **env}
+    with open(log, "w", encoding="utf-8") as f:
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=e)
+    if r.returncode != 0:
+        tail = log.read_text(encoding="utf-8", errors="replace")[-600:]
+        raise ChainError(f"{cmd[1] if len(cmd) > 1 else cmd[0]} exited {r.returncode}: {tail}")
+
+
+def read_rttm(p: Path) -> list[tuple[float, float, str]]:
+    out = []
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        f = ln.split()
+        if f and f[0] == "SPEAKER":
+            out.append((float(f[3]), float(f[3]) + float(f[4]), f[7]))
+    return out
+
+
+def most_talk(turns: list[tuple[float, float, str]]) -> dict:
+    """Without a voice sample: the label with most speaking time is the tutor (the run is marked unsure)."""
+    c: collections.Counter = collections.Counter()
+    for s, e, k in turns:
+        c[k] += e - s
+    tut = c.most_common(1)[0][0] if c else None
+    return {"tutor_label": tut,
+            "speakers": [{"start": s, "end": e, "speaker": "GS" if k == tut else "HS"} for s, e, k in turns]}
+
+
+def run(audio: Path, work: Path, sample: Path | None = None, speakers: int = 2) -> dict:
+    work.mkdir(parents=True, exist_ok=True)
+    timing: dict[str, int] = {}
+    t_all = time.monotonic()
+
+    def step(name: str, fn) -> None:
+        t = time.monotonic()
+        fn()
+        timing[name] = round(time.monotonic() - t)
+
+    wav = work / "lesson.wav"
+    step("decode", lambda: _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio), "-ac", "1", "-ar", "16000",
+                                 str(wav)], work / "decode.log"))
+    step("diarise", lambda: _run([PY, str(HOME / "src/3D-Speaker/speakerlab/bin/infer_diarization.py"),
+                                  "--wav", str(wav), "--out_dir", str(work), "--speaker_num", str(speakers),
+                                  "--nprocs", "1", "--diable_progress_bar"], work / "diar.log"))
+    rttm = work / "lesson.rttm"
+    if not rttm.exists() or not read_rttm(rttm):
+        raise ChainError("diarisation found no speech")
+
+    labels = work / "labels.json"
+    naming = "most_talk"
+    if sample is not None:
+        def name() -> None:
+            swav = work / "sample.wav"
+            _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(sample), "-ac", "1", "-ar", "16000", str(swav)],
+                 work / "sample.log")
+            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                                        "csv=p=0", str(swav)], capture_output=True, text=True).stdout or 0)
+            # The sample is the tutor alone: one turn over the whole clip.
+            (work / "sample.rttm").write_text(f"SPEAKER sample 1 0.000 {dur:.3f} <NA> <NA> tutor <NA> <NA>\n")
+            _run([PY, str(CHAIN / "voiceprint.py"), str(EMB), str(wav), str(rttm), str(work / "named"),
+                  f"{swav}={work / 'sample.rttm'}"], work / "name.log", TURNS="0")
+            (work / "named.print-label.json").replace(labels)
+        step("name", name)
+        naming = "voice_sample"
+    else:
+        step("name", lambda: labels.write_text(json.dumps(most_talk(read_rttm(rttm))), encoding="utf-8"))
+
+    out = work / "transcript.json"
+    step("transcribe", lambda: _run([PY, str(CHAIN / "transcribe_turns.py"), str(audio), str(labels), str(out)],
+                                    work / "asr.log", GIPFORMER_DIR=str(HOME / "gipformer")))
+    qc_out = work / "qc.json"
+    qc = None
+    if VAD.exists():
+        try:
+            step("check", lambda: _run([PY, str(CHAIN / "qc_transcript.py"), str(out), str(wav), str(qc_out), str(VAD)],
+                                       work / "qc.log"))
+            qc = json.loads(qc_out.read_text(encoding="utf-8"))
+        except ChainError as e:  # a failed check does not lose the transcript
+            qc = {"verdict": "unchecked", "error": str(e)[:300]}
+
+    raw = json.loads(out.read_text(encoding="utf-8"))
+    turns = [{"start": t["start"], "end": t["end"], "speaker": t["spk"], "text": t.get("text", ""),
+              "unclear": bool(t.get("unclear"))} for t in raw]
+    timing["total"] = round(time.monotonic() - t_all)
+    return {"turns": turns, "naming": naming, "unsure": naming == "most_talk", "qc": qc, "timing_s": timing}

@@ -1,0 +1,43 @@
+# transcriber — lesson audio to speaker turns, on our own server in Vietnam
+
+Build plan P1 (`toptutor-main/60-output/02-specs/pipeline-v2-build-plan.md`). Runs the decided chain
+(decision 2026-11-28): 3D-Speaker CAM++ finds 2 speakers → the tutor is named by the tutor's voice sample
+(or, without one, by who talks most, marked `unsure`) → Gipformer 1.5 writes each turn → `qc_transcript.py`
+gives a verdict (clean / warn / hold). Its own image: `tutora-ai`'s main image has no torch on purpose.
+
+## API
+
+Every call but `/health` needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
+
+| Call | Body / answer |
+|---|---|
+| `POST /jobs` | `{lesson_id, audio_url, voice_sample_url?, speakers?=2}`; both URLs `https://` (presigned). Answer 202 `{job_id, status: "queued", position}` |
+| `GET /jobs/{id}` | `{status: queued\|running\|done\|failed, wait_s, turns: [{start, end, speaker: GS\|HS, text, unclear}], naming: voice_sample\|most_talk, unsure, qc, timing_s, error?}` |
+| `GET /health` | `{ok, queued, running, oldest_wait_s}`; `oldest_wait_s` over 600 is the sign for a second server |
+
+The backend polls. Results stay in memory for `RESULT_TTL_H` hours (24), then are dropped.
+
+## What it keeps
+
+Nothing on disk past a job: the audio and work files live in one job folder, deleted when the job ends (and the
+whole work folder is cleared at start). The presigned links are dropped once fetched. Names are removed by the
+backend, as today; this service sees audio and raw words only.
+
+## Settings
+
+`TRANSCRIBER_TOKEN` (required), `WORKERS` (1), `THREADS` (4), `RESULT_TTL_H` (24), `MAX_AUDIO_MB` (400),
+`ASR_HOME` (`/models`). One worker because a 1 h 41 min lesson peaks at 3.9 GB RAM and takes 283 s on
+Vietnix Linux 4 (4 vCPU, 8 GB), 2026-12-12; two at once would pass 7.9 GB.
+
+## Run
+
+On the server, models at `/root/asr-test` (`src/3D-Speaker`, `gipformer`, `models/sherpa`, `silero_vad.onnx`),
+modelscope cache at `/root/.cache/modelscope`, token in `./.env`:
+
+    docker compose up -d --build
+
+The port listens on `127.0.0.1:8090` until the backend's IP is known; then publish it and let `ufw` admit that IP
+alone. Tests (no models needed): `python -m pytest transcriber/tests`.
+
+`chain/` holds copies of `voiceprint.py`, `transcribe_turns.py` and `qc_transcript.py` from
+`toptutor-main/10-knowledge/04-evaluation/98-notes/asr-test/` (2026-12-12); a change there is copied here.
