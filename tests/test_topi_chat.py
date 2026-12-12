@@ -296,3 +296,45 @@ def test_agent_rewrite_fixes_unproved_claims(monkeypatch):
     assert c["retried"] is True and c["first_pass"] == {"pupil_claims": 1, "supported": 0}
     assert (c["pupil_claims"], c["supported"], c["dropped"]) == (1, 1, 0)
     assert out["answer"].startswith("Bản ghi máy ghi em đáp EC") and [x["turn"] for x in out["citations"]] == [1]
+
+
+def test_verify_asks_again_for_a_skipped_sentence(monkeypatch):
+    asked = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        ids = [int(l.split()[1].rstrip(":")) for l in prompt.splitlines() if l.startswith("Ý ")]
+        asked.append(ids)
+        return {"verdicts": [{"i": i, "supported": "yes", "why": "x"} for i in ids if len(asked) > 1 or i == 0]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    s = chat.resolve_turns([
+        {"text": "Em nói EC.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]},
+        {"text": "Em lập đúng AD.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 4}]},
+    ], {"A": SEGS})
+    n = asyncio.run(chat.verify(None, "m", s, {"A": SEGS}))
+    assert n == 2 and asked == [[0, 1], [1]]  # lần hai chỉ hỏi ý bị bỏ sót
+    assert [x["supported"] for x in s] == ["yes", "yes"]
+
+
+def test_prose_style_in_full_mode(monkeypatch):
+    seen = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        seen.append((feature, prompt))
+        if feature == "topi_chat_verify":
+            return {"verdicts": [{"i": int(l.split()[1].rstrip(":")), "supported": "partly" if "chắc" in l else "yes",
+                                  "why": "x"} for l in prompt.splitlines() if l.startswith("Ý ")]}
+        assert feature == "topi_chat_prose" and system == chat.PROSE
+        assert "LESSON-A" not in prompt and "[T4 0:00:33] HS:" in prompt and "[#" not in prompt
+        if "BƯỚC KIỂM TRA" in prompt:
+            return {"answer": "Em lập đúng AD [L1:T4]. Bạn cho em luyện thêm tỉ số."}
+        return {"answer": "Em lập đúng AD [L1:T4]. Em chắc chắn hiểu hết [L1:T5]. Bạn cho em luyện thêm tỉ số."}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
+                                  lessons=_agent_lessons(), read_mode="full", style="prose"))
+    c = out["citation_check"]
+    assert out["reading"]["style"] == "prose" and c["retried"] is True
+    assert c["first_pass"] == {"pupil_claims": 2, "supported": 1} and (c["pupil_claims"], c["supported"]) == (1, 1)
+    assert out["answer"] == "Em lập đúng AD. Bạn cho em luyện thêm tỉ số."
+    assert out["citations"][0]["lesson"] == "LESSON-A" and out["citations"][0]["turn"] == 4

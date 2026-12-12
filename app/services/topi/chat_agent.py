@@ -301,9 +301,8 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         out = to_sentences(answer_text, tools.alias, transcripts)
         block = C.verify_block(out, transcripts)
         t0 = time.monotonic()
-        await C.verify(client, model, out, transcripts)
+        usage["calls"] += await C.verify(client, model, out, transcripts)
         if block:
-            usage["calls"] += 1
             usage["prompt_chars"] += len(C.VERIFY) + len(block)
             steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
                           "tokens_est": (len(C.VERIFY) + len(block)) // 4})

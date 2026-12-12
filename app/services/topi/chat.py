@@ -62,6 +62,36 @@ Chấm từng ý:
 "no" = các lượt không cho thấy điều câu nói.
 Trả về JSON: {"verdicts": [{"i": 0, "supported": "yes|partly|no", "why": "một câu ngắn"}]}"""
 
+PROSE = """Bạn là Topi, trợ lý của gia sư toán. Trả lời câu hỏi của gia sư về MỘT học sinh, CHỈ dựa trên các nguồn được đưa:
+1. HỒ SƠ HỌC SINH: mỗi kỹ năng có tên, trạng thái (code tính, quy tắc chặt) và số đếm từng buổi ("by_lesson"): "solo_right_all" = mọi lượt em tự làm đúng; "solo_right_3plus_words" = phần trong đó có lời đáp từ 3 từ; "errors" = lượt sai; "unfinished" = lượt chưa trọn. Với buổi đang đọc, "evidence" cho mã lượt "turn" của các lượt sai/đúng tiêu biểu.
+2. SỐ ĐẾM TÍNH SẴN: dùng đúng các số này, không tự cộng. Số đếm là số LƯỢT, không phải số bài.
+3. Khi có bản ghi: BẢN ĐỒ KỸ NĂNG (mã và tên). Hồ sơ chỉ chứa những kỹ năng Topi đã phát hiện; bản ghi cho thấy kỹ năng khác thì nói Topi chưa ghi kỹ năng này.
+4. Có thể có lời nói của 1–2 buổi (L1, L2… là mã buổi): mỗi lượt có mã [Tn], mốc giờ, người nói (GS = gia sư, HS = học sinh). Máy chép, có thể nghe nhầm, nhất là lời ngắn. Câu gia sư hỏi đứng TRƯỚC lời em đáp.
+CÂU TRẢ LỜI:
+- Văn xuôi tự nhiên như đồng nghiệp nhắn tin, dài vừa với câu hỏi (thường 2–5 câu, tối đa khoảng 120 từ). Không tiêu đề, không bảng, không gạch đầu dòng. Chỉ 1–2 điều quan trọng nhất; không đọc lại cả hồ sơ.
+- LUẬT CỨNG: mỗi câu nói học sinh hoặc gia sư ĐÃ nói/làm/sai gì ở một chỗ cụ thể phải kèm mã lượt chứng minh, đặt trước dấu chấm, ví dụ: "Em nêu sai tỉ số [L2:T145]." (tối đa 3 mã một câu). Chỉ nói đúng điều các lượt đó cho thấy. Lời em 1–2 từ: nói "bản ghi máy ghi … (có thể nghe nhầm)". Dẫn lời ai đó (trong ngoặc kép) thì phải có mã lượt.
+- Nhận định, giải thích, gợi ý của bạn và số đếm/trạng thái từ hồ sơ: không cần mã lượt. Dùng đúng trạng thái, không tự nâng; "lỗi ở 1 buổi" và "chưa đủ bằng chứng" không phải lỗ hổng.
+- Không có trong nguồn: nói thẳng hồ sơ và bản ghi không cho thấy. Không đoán. Sửa tiền đề sai của câu hỏi nếu có.
+- Không viết mã kỹ năng (H8.03…) hay mã buổi (L2) trong câu: gọi kỹ năng bằng tên ngắn, gọi buổi bằng ngày ("buổi 8/12").
+- Tiếng Việt, xưng "bạn" với gia sư, gọi học sinh là "em". Không nêu tên người. Câu trả lời chỉ cho gia sư.
+- Câu hỏi nối tiếp lượt hỏi đáp trước ("vậy…", "còn…", "buổi đó…") thì hiểu theo câu trước.
+- Gia sư muốn NGHE audio một đoạn: nói bấm vào mốc giờ ở phần nguồn bên dưới, và trích lại đúng lượt đó.
+Trả về JSON: {"answer": "câu trả lời", "skills": ["mã kỹ năng nói tới"]}"""
+
+
+def lesson_aliases(lessons: list[dict]) -> dict[str, str]:
+    """L1, L2… theo ngày → mã buổi thật: mã ngắn để mô hình trích, mã thật không lộ ra."""
+    order = sorted(lessons, key=lambda L: L.get("date") or "")
+    return {f"L{k + 1}": L["lesson_id"] for k, L in enumerate(order)}
+
+
+def hide_ids(text: str, alias: dict[str, str]) -> str:
+    """Mã buổi thật → L1, L2…; mã lượt [#n → [Tn (dạng trích của văn xuôi)."""
+    for a, lid in sorted(alias.items(), key=lambda x: -len(x[1])):
+        text = text.replace(lid, a)
+    return re.sub(r"\[#(\d+) ", r"[T\1 ", text)
+
+
 def latest(timeline: list[dict]) -> str | None:
     if not timeline:
         return None
@@ -240,10 +270,10 @@ def resolve_turns(sentences: list[dict], transcripts: dict[str, list[dict]]) -> 
     return out
 
 
-def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]]) -> str:
+def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]], only: set[int] | None = None) -> str:
     parts = []
     for i, x in enumerate(sentences):
-        if x["kind"] not in CITED or x["missing"]:
+        if x["kind"] not in CITED or x["missing"] or (only is not None and i not in only):
             continue
         lines = [f"Ý {i}: {x['text']}"]
         for t in x["turns"]:
@@ -258,26 +288,36 @@ def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]]) -> s
     return "\n\n".join(parts)
 
 
-async def verify(client, model: str, sentences: list[dict], transcripts: dict[str, list[dict]]) -> None:
-    """Ghi 'supported' (yes|partly|no) và 'why' vào từng ý 'pupil'. Ý thiếu lượt: 'no'."""
+async def verify(client, model: str, sentences: list[dict], transcripts: dict[str, list[dict]]) -> int:
+    """Ghi 'supported' (yes|partly|no) và 'why' vào từng ý 'pupil'/'tutor'. Ý thiếu lượt: 'no'.
+    Mô hình kiểm tra đôi khi bỏ sót một ý (H03, H04 ngày 2026-12-12): hỏi lại một lần riêng các ý đó,
+    rồi mới coi là chưa chứng minh. Trả số lượt gọi mô hình."""
     for x in sentences:
         if x["kind"] in CITED and x["missing"]:
             x["supported"], x["why"] = "no", "không có lượt trích"
-    block = verify_block(sentences, transcripts)
-    if not block:
-        return
-    res = await generate_json(client, model=model, feature="topi_chat_verify", system=VERIFY, prompt=block)
-    for v in (res or {}).get("verdicts", []) if isinstance(res, dict) else []:
-        try:
-            i = int(v.get("i"))
-        except (TypeError, ValueError):
-            continue
-        if 0 <= i < len(sentences) and sentences[i]["kind"] in CITED:
-            sentences[i]["supported"] = v.get("supported") if v.get("supported") in ("yes", "partly", "no") else "no"
-            sentences[i]["why"] = v.get("why", "")
-    for x in sentences:  # ý không được chấm coi như chưa chứng minh
+    calls = 0
+    todo: set[int] | None = None
+    for _ in range(2):
+        block = verify_block(sentences, transcripts, todo)
+        if not block:
+            break
+        calls += 1
+        res = await generate_json(client, model=model, feature="topi_chat_verify", system=VERIFY, prompt=block)
+        for v in (res or {}).get("verdicts", []) if isinstance(res, dict) else []:
+            try:
+                i = int(v.get("i"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(sentences) and sentences[i]["kind"] in CITED and (todo is None or i in todo):
+                sentences[i]["supported"] = v.get("supported") if v.get("supported") in ("yes", "partly", "no") else "no"
+                sentences[i]["why"] = v.get("why", "")
+        todo = {i for i, x in enumerate(sentences) if x["kind"] in CITED and not x["missing"] and "supported" not in x}
+        if not todo:
+            break
+    for x in sentences:  # ý vẫn không được chấm coi như chưa chứng minh
         if x["kind"] in CITED and "supported" not in x:
             x["supported"], x["why"] = "no", "không được kiểm tra"
+    return calls
 
 
 def bad(sentences: list[dict]) -> list[dict]:
@@ -337,10 +377,12 @@ def problem_turns(outl: list[dict], ids: set[str], n: int, margin: int = 2) -> l
 async def answer(client, *, student_id: str, grade: int | None, question: str, lessons: list[dict],
                  focus_lesson_id: str | None = None, corrections: list[dict] | None = None,
                  history: list[dict] | None = None, model: str = "gpt-6-luna",
-                 read_mode: str = "problems") -> dict:
+                 read_mode: str = "problems", style: str = "typed") -> dict:
     """read_mode: "problems" = đọc mục lục buổi và lời nói của các bài liên quan (lùi về cả buổi khi
     không chứng minh được); "full" = đọc cả bản ghi của buổi được hỏi; "agent" = mô hình tự đọc bằng
-    công cụ rồi viết văn xuôi tự do (chat_agent.py)."""
+    công cụ rồi viết văn xuôi tự do (chat_agent.py).
+    style (problems, full): "typed" = các ý có loại (SYSTEM); "prose" = văn xuôi tự do có mã lượt [L2:T145]
+    (PROSE), cùng luật trích dẫn; sau kiểm tra, ý "partly" giữ với "(chưa chắc)", ý "no" bị bỏ."""
     if read_mode == "agent":
         from . import chat_agent  # nhập muộn: chat_agent dùng các hàm của module này
         return await chat_agent.answer(client, student_id=student_id, grade=grade, question=question,
@@ -400,7 +442,12 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                 ctx += f"\n\nLỜI NÓI ĐÃ CHỌN BUỔI {lid} (buổi {dates.get(lid, '')}; '…' = phần bỏ qua):\n{turns_text(lid, segs, idx)}"
         return ctx, info
 
+    prose = style == "prose"
+    alias = lesson_aliases(lessons)
+
     async def draft_and_check(ctx: str) -> tuple[list[dict], dict, bool]:
+        if prose:
+            return await prose_and_check(ctx)
         prompt = ctx + tail
         draft = await call("topi_chat", SYSTEM, prompt)
         sentences = resolve_turns(draft.get("sentences") or [], transcripts)
@@ -419,14 +466,40 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                 sentences, draft = sentences2, redo
         return sentences, draft, retried
 
+    async def prose_and_check(ctx: str) -> tuple[list[dict], dict, bool]:
+        from .chat_agent import REWRITE, to_sentences  # nhập muộn: chat_agent dùng module này
+        prompt = hide_ids(ctx + tail, alias)
+        draft = await call("topi_chat_prose", PROSE, prompt)
+        text = str(draft.get("answer") or "").strip()
+        sentences = to_sentences(text, alias, transcripts)
+        await verify_counted(sentences)
+        if not first:  # bản nháp đầu tiên, trước mọi lần viết lại hay đọc cả buổi
+            first["pupil_claims"] = sum(1 for x in sentences if x["kind"] in CITED)
+            first["supported"] = sum(1 for x in sentences if x["kind"] in CITED and x.get("supported") == "yes")
+        retried = False
+        if bad(sentences):
+            retried = True
+            fb = "\n".join(f"- \"{x['text']}\" ({'không có mã lượt' if x['missing'] else x.get('supported')}): "
+                           f"{x.get('why', '')}" for x in bad(sentences))
+            redo = await call("topi_chat_prose", PROSE,
+                              f"{prompt}\n\nBẢN NHÁP:\n{text}\n\nBƯỚC KIỂM TRA thấy các câu sau CHƯA được lượt trích "
+                              f"chứng minh:\n{fb}\n\n{REWRITE}")
+            text2 = str(redo.get("answer") or "").strip()
+            if text2:
+                sentences2 = to_sentences(text2, alias, transcripts)
+                await verify_counted(sentences2)
+                sentences, draft = sentences2, redo
+        return sentences, draft, retried
+
+    first: dict = {}
+
     async def verify_counted(sentences: list[dict]) -> None:
         block = verify_block(sentences, transcripts)
-        if block:
-            usage["calls"] += 1
-            usage["prompt_chars"] += len(VERIFY) + len(block)
         t0 = time.monotonic()
-        await verify(client, model, sentences, transcripts)
+        n = await verify(client, model, sentences, transcripts)
+        usage["calls"] += n
         if block:
+            usage["prompt_chars"] += len(VERIFY) + len(block)
             steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
                           "tokens_est": (len(VERIFY) + len(block)) // 4})
 
@@ -439,9 +512,14 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
             sentences, draft, retried = await draft_and_check(full_ctx())
     else:
         sentences, draft, retried = await draft_and_check(full_ctx())
+    dates_all = {**dates, **{a: dates.get(lid, "") for a, lid in alias.items()}}
+    unsure = []
     for x in sentences:
-        x["text"] = humanize(x["text"], titles, dates)
-    dropped = bad(sentences)
+        x["text"] = humanize(x["text"], titles, dates_all)
+        if prose and x["kind"] in CITED and x.get("supported") == "partly":
+            x["text"] = x["text"].rstrip(".") + " (chưa chắc)."
+            unsure.append(x)
+    dropped = [x for x in bad(sentences) if x not in unsure]
     kept = [x for x in sentences if x not in dropped]
     if not kept:
         kept = [{"text": "Topi chưa tìm được lượt nói nào trong bản ghi chứng minh rõ điều này.", "kind": "note",
@@ -464,12 +542,13 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         "skills": draft.get("skills") or [],
         "unsure": draft.get("unsure", "") or "",
         "lessons_read": read,
-        "reading": {"mode": mode, "fell_back": fell_back, "picked": (pick_info or {}).get("picked", []),
+        "reading": {"mode": mode, "style": "prose" if prose else "typed", "fell_back": fell_back, "picked": (pick_info or {}).get("picked", []),
                     "whole_lesson": (pick_info or {}).get("whole_lesson", False),
                     "calls": usage["calls"], "prompt_tokens_est": usage["prompt_chars"] // 4,
                     "seconds": total, "steps": steps},
         "citation_check": {"pupil_claims": len(pupil), "supported": sum(1 for x in pupil if x.get("supported") == "yes"),
                            "dropped": len(dropped), "dropped_items": [{"text": x["text"], "why": x.get("why")} for x in dropped],
-                           "retried": retried, "uncertain": sum(1 for c in citations if c.get("uncertain"))},
+                           "retried": retried, "uncertain": sum(1 for c in citations if c.get("uncertain")),
+                           "unsure_kept": len(unsure), **({"first_pass": first} if first else {})},
         "model": model,
     }
