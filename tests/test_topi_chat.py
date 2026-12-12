@@ -182,3 +182,33 @@ def test_problems_mode_reads_only_picked_problems_then_falls_back(monkeypatch):
     assert out["reading"]["mode"] == "problems" and out["reading"]["picked"] == ["P1-X1"]
     assert out["reading"]["fell_back"] is True and out["citation_check"]["dropped"] == 0
     assert out["reading"]["prompt_tokens_est"] > 0
+
+
+def test_verify_asks_again_for_a_skipped_sentence(monkeypatch):
+    asked = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        ids = [int(l.split()[1].rstrip(":")) for l in prompt.splitlines() if l.startswith("Ý ")]
+        asked.append(ids)
+        return {"verdicts": [{"i": i, "supported": "yes", "why": "x"} for i in ids if len(asked) > 1 or i == 0]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    s = chat.resolve_turns([
+        {"text": "Em nói EC.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 1}]},
+        {"text": "Em lập đúng AD.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 4}]},
+    ], {"A": SEGS})
+    n = asyncio.run(chat.verify(None, "m", s, {"A": SEGS}))
+    assert n == 2 and asked == [[0, 1], [0]]  # lần hai chỉ hỏi ý bị bỏ sót, đánh số lại từ 0
+    assert [x["supported"] for x in s] == ["yes", "yes"]
+
+
+def test_verify_numbers_sent_claims_from_zero(monkeypatch):
+    """Ý về em đứng sau một câu nhận định: gửi đi là "Ý 0", kết quả i=0 gắn đúng vào ý đó."""
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        assert [l.split(":")[0] for l in prompt.splitlines() if l.startswith("Ý ")] == ["Ý 0"]
+        return {"verdicts": [{"i": 0, "supported": "yes", "why": "x"}]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    s = chat.resolve_turns([{"text": "Bạn nên ôn tỉ số.", "kind": "note"},
+                            {"text": "Em lập đúng AD.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 4}]}], {"A": SEGS})
+    assert asyncio.run(chat.verify(None, "m", s, {"A": SEGS})) == 1 and s[1]["supported"] == "yes"

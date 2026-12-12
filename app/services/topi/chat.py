@@ -240,12 +240,19 @@ def resolve_turns(sentences: list[dict], transcripts: dict[str, list[dict]]) -> 
     return out
 
 
-def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]]) -> str:
+def to_check(sentences: list[dict], only: set[int] | None = None) -> list[int]:
+    """Vị trí (trong sentences) của các ý gửi đi kiểm tra, theo thứ tự gửi."""
+    return [i for i, x in enumerate(sentences)
+            if x["kind"] in CITED and not x["missing"] and (only is None or i in only)]
+
+
+def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]], only: set[int] | None = None) -> str:
+    """Các ý đánh số 0, 1, 2… theo thứ tự gửi, không theo vị trí trong câu trả lời: mô hình kiểm tra hay tự
+    đánh lại từ 0, nên số khác thứ tự làm kết quả gắn nhầm câu (thấy 2026-12-12: "Ý 1" được trả về là i=0)."""
     parts = []
-    for i, x in enumerate(sentences):
-        if x["kind"] not in CITED or x["missing"]:
-            continue
-        lines = [f"Ý {i}: {x['text']}"]
+    for k, i in enumerate(to_check(sentences, only)):
+        x = sentences[i]
+        lines = [f"Ý {k}: {x['text']}"]
         for t in x["turns"]:
             segs = transcripts[t["lesson"]]
             lo, hi = max(0, t["turn"] - TURN_WINDOW), min(len(segs), t["turn"] + TURN_WINDOW + 1)
@@ -258,26 +265,38 @@ def verify_block(sentences: list[dict], transcripts: dict[str, list[dict]]) -> s
     return "\n\n".join(parts)
 
 
-async def verify(client, model: str, sentences: list[dict], transcripts: dict[str, list[dict]]) -> None:
-    """Ghi 'supported' (yes|partly|no) và 'why' vào từng ý 'pupil'. Ý thiếu lượt: 'no'."""
+async def verify(client, model: str, sentences: list[dict], transcripts: dict[str, list[dict]]) -> int:
+    """Ghi 'supported' (yes|partly|no) và 'why' vào từng ý 'pupil'/'tutor'. Ý thiếu lượt: 'no'.
+    Mô hình kiểm tra đôi khi bỏ sót một ý (H03, H04 ngày 2026-12-12): hỏi lại một lần riêng các ý đó,
+    rồi mới coi là chưa chứng minh. Trả số lượt gọi mô hình."""
     for x in sentences:
         if x["kind"] in CITED and x["missing"]:
             x["supported"], x["why"] = "no", "không có lượt trích"
-    block = verify_block(sentences, transcripts)
-    if not block:
-        return
-    res = await generate_json(client, model=model, feature="topi_chat_verify", system=VERIFY, prompt=block)
-    for v in (res or {}).get("verdicts", []) if isinstance(res, dict) else []:
-        try:
-            i = int(v.get("i"))
-        except (TypeError, ValueError):
-            continue
-        if 0 <= i < len(sentences) and sentences[i]["kind"] in CITED:
-            sentences[i]["supported"] = v.get("supported") if v.get("supported") in ("yes", "partly", "no") else "no"
-            sentences[i]["why"] = v.get("why", "")
-    for x in sentences:  # ý không được chấm coi như chưa chứng minh
+    calls = 0
+    todo: set[int] | None = None
+    for _ in range(2):
+        block = verify_block(sentences, transcripts, todo)
+        if not block:
+            break
+        calls += 1
+        sent = to_check(sentences, todo)
+        res = await generate_json(client, model=model, feature="topi_chat_verify", system=VERIFY, prompt=block)
+        for v in (res or {}).get("verdicts", []) if isinstance(res, dict) else []:
+            try:
+                k = int(v.get("i"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= k < len(sent):
+                i = sent[k]
+                sentences[i]["supported"] = v.get("supported") if v.get("supported") in ("yes", "partly", "no") else "no"
+                sentences[i]["why"] = v.get("why", "")
+        todo = {i for i, x in enumerate(sentences) if x["kind"] in CITED and not x["missing"] and "supported" not in x}
+        if not todo:
+            break
+    for x in sentences:  # ý vẫn không được chấm coi như chưa chứng minh
         if x["kind"] in CITED and "supported" not in x:
             x["supported"], x["why"] = "no", "không được kiểm tra"
+    return calls
 
 
 def bad(sentences: list[dict]) -> list[dict]:
@@ -415,12 +434,11 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
 
     async def verify_counted(sentences: list[dict]) -> None:
         block = verify_block(sentences, transcripts)
-        if block:
-            usage["calls"] += 1
-            usage["prompt_chars"] += len(VERIFY) + len(block)
         t0 = time.monotonic()
-        await verify(client, model, sentences, transcripts)
+        n = await verify(client, model, sentences, transcripts)
+        usage["calls"] += n
         if block:
+            usage["prompt_chars"] += len(VERIFY) + len(block)
             steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
                           "tokens_est": (len(VERIFY) + len(block)) // 4})
 
