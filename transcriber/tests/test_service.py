@@ -94,3 +94,12 @@ def test_most_talk_names_the_longer_speaker(tmp_path):
     p.write_text("SPEAKER x 1 0.0 10.0 <NA> <NA> 0 <NA> <NA>\nSPEAKER x 1 10.0 2.0 <NA> <NA> 1 <NA> <NA>\n")
     m = runner.most_talk(runner.read_rttm(p))
     assert m["tutor_label"] == "0" and [s["speaker"] for s in m["speakers"]] == ["GS", "HS"]
+
+
+def test_error_hides_link_signature(client, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("403 for url 'https://h.test/a.m4a?X-Amz-Signature=secret&X-Amz-Credential=k'")
+    monkeypatch.setattr(runner, "run", boom)
+    jid = client.post("/jobs", json=BODY, headers=H).json()["job_id"]
+    r = wait(client, jid)
+    assert "secret" not in r["error"] and "https://h.test/a.m4a?…" in r["error"]

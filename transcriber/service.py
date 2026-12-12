@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -83,7 +84,9 @@ async def work_one(jid: str) -> None:
         log.info("transcriber job %s lesson %s done: %d turns, %s", jid, j["req"]["lesson_id"], len(res["turns"]),
                  res["timing_s"])
     except Exception as e:  # noqa: BLE001 — every failure goes back to the backend as a failed job
-        j.update(status="failed", error=f"{type(e).__name__}: {str(e)[:500]}")
+        # A presigned link carries a signature: never echo its query string back.
+        msg = re.sub(r"(https?://[^\s?'\"]+)\?[^\s'\"]*", r"\1?…", str(e))
+        j.update(status="failed", error=f"{type(e).__name__}: {msg[:500]}")
         log.warning("transcriber job %s lesson %s failed: %s", jid, j["req"]["lesson_id"], j["error"])
     finally:
         j["finished"] = time.time()
