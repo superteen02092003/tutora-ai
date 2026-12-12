@@ -574,16 +574,35 @@ def rank(synth: dict, chains: dict, segments: list[dict], grade: Optional[int]) 
 
 
 # ---------------------------------------------------------------- S4 writers
+TEACHING_SKILLS = {"B1": "Để em thử trước", "B2": "Hỏi câu dẫn dắt", "B3": "Để em giải thích",
+                   "B4": "Kiểm tra em hiểu chưa", "C1": "Tìm nguyên nhân lỗi trước khi sửa",
+                   "C2": "Chỉ ra dòng sai để em tự sửa", "A1": "Mở đầu bằng ôn nhanh",
+                   "A2": "Nói rõ mục tiêu buổi học", "A3": "Chia nhỏ bước, làm mẫu một bài",
+                   "A4": "Em tự tóm tắt cuối buổi", "D1": "Hiểu bản chất trước công thức",
+                   "E1": "Dạy em tự kiểm tra bài"}
 S4_SYSTEM = """You write, in Vietnamese, what a tutoring assistant app gives after one 1:1 maths lesson, ONLY from the checked findings you get (no transcript). Address the tutor as "bạn", the pupil as "em" in tutor text and "con" in parent text. No codes, no ids, no markdown, no maths symbols in parent text.
 
 Output ONE JSON object:
 {"zalo": {"content": "", "homework": "", "notes": ""},
- "tips": {"did_well": {"text", "seg"}, "try_next": {"text", "seg"}, "talk_more": {"text", "seg"}},
+ "tips": {"did_well": {"skill", "text", "seg"}, "try_next": {"skill", "text", "seg"}, "talk_more": {"text", "seg"}},
  "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
 - zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words.
-- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment: what the tutor did, and what to do instead (or keep doing). If a tutor maths error is given, try_next addresses it first.
+- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. Each tip names ONE teaching skill from TEACHING SKILLS below in "skill" (its code); pick the skill whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment (1 sentence), then "Tốt vì " + why it helps the pupil learn, from that skill's reason (1 sentence). try_next.text: what to do next time, with one sample sentence the tutor can say to the pupil in quotes, then "Tốt vì " + the reason. If a tutor maths error is given, try_next addresses it first (skill C1 or C2).
+TEACHING SKILLS (code · Vietnamese name · sign in the lesson · reason; teaching-skill-map.md, 2026-12-13):
+B1 · Để em thử trước · tutor gives a task and waits or only prompts before any hint · em tự xây bước giải nên nhớ lâu, vật lộn một chút là một phần của việc học
+B2 · Hỏi câu dẫn dắt · a why/how/what-next question instead of telling · câu hỏi buộc em suy luận và cho bạn thấy em đang ở đâu
+B3 · Để em giải thích · tutor asks the pupil to explain or retell the method · giải thích giúp em chuyển từ chép sang hiểu và luyện cách nói toán
+B4 · Kiểm tra em hiểu chưa · a short similar question before moving on, not just "hiểu chưa?" · câu kiểm tra thật lộ ra lỗ hổng trước khi nó lớn
+C1 · Tìm nguyên nhân lỗi trước khi sửa · asks how the pupil got the wrong result · sửa đúng nguyên nhân thì lỗi không quay lại
+C2 · Chỉ ra dòng sai để em tự sửa · points to the wrong step, the pupil corrects it · em tự sửa nên em nhớ lâu hơn khi bạn chỉ gợi ý nhỏ
+A1 · Mở đầu bằng ôn nhanh · early in the lesson the pupil recalls last lesson's work · nhớ lại từ trí nhớ giúp kiến thức bám lâu và lộ chỗ đã quên
+A2 · Nói rõ mục tiêu buổi học · says what the pupil will be able to do · mục tiêu rõ giữ cả hai tập trung vào lỗ hổng quan trọng
+A3 · Chia nhỏ bước, làm mẫu một bài · one worked example, then the pupil does the next · ý mới dễ nắm hơn khi đi từng bước
+A4 · Em tự tóm tắt cuối buổi · the pupil says what was learned · tóm tắt vừa là ôn vừa cho bạn biết em nhớ được gì
+D1 · Hiểu bản chất trước công thức · explains why a rule holds before drilling it · em hiểu thì tự dựng lại được công thức khi gặp dạng mới
+E1 · Dạy em tự kiểm tra bài · prompts the pupil to check by substituting or to plan steps · tự kiểm tra giúp em giảm lỗi sơ ý
 - check: exactly 2 NEW short problems for the focus misunderstanding, then exactly 1 for each "to_check" skill (seen once today: the tutor checks at the next lesson's opening whether it is a gap), with answers, in SymPy syntax (* for times, ** for power); each item also has "skill": the skill it checks. [] if there is no focus and nothing to check."""
 
 
@@ -616,6 +635,11 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
         if isinstance(v, dict) and v.get("text") and v.get("seg") in cand_segs:
             tips[k] = {"text": clean(v["text"]), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
                        "t": cand_segs[v["seg"]]["t"]}
+            code = str(v.get("skill") or "").strip().upper()
+            if k != "talk_more" and code in TEACHING_SKILLS:
+                # Skill map (teaching-skill-map.md): the tutor sees which skill and why, not only what.
+                tips[k]["skill"] = code
+                tips[k]["text"] = f"{TEACHING_SKILLS[code]}: {tips[k]['text']}"
         elif v:
             dropped.append({"step": "S4", "label": f"tips.{k}", "reason": "seg_not_a_candidate_moment"})
     z = out.get("zalo") or {}
