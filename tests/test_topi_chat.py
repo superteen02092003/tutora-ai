@@ -350,3 +350,36 @@ def test_verify_numbers_sent_claims_from_zero(monkeypatch):
     s = chat.resolve_turns([{"text": "Bạn nên ôn tỉ số.", "kind": "note"},
                             {"text": "Em lập đúng AD.", "kind": "pupil", "turns": [{"lesson": "A", "turn": 4}]}], {"A": SEGS})
     assert asyncio.run(chat.verify(None, "m", s, {"A": SEGS})) == 1 and s[1]["supported"] == "yes"
+
+
+def _prose_problems_run(monkeypatch, verdict):
+    seen = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        seen.append((feature, prompt))
+        if feature == "topi_chat_select":
+            return {"problems": [{"lesson": "LESSON-A", "id": "P1-X1"}], "whole_lesson": False}
+        if feature == "topi_chat_verify":
+            return {"verdicts": [{"i": 0, "supported": verdict, "why": "x"}]}
+        return {"answer": "Em lập đúng AD [L1:T4]."}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    topi = _topi()
+    topi["map"]["problems"][0].update({"start_seg": 3, "end_seg": 4})
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?", style="prose",
+                                  lessons=[{"lesson_id": "LESSON-A", "date": "2026-12-01", "topi": topi, "segments": SEGS}]))
+    return out, [f for f, _ in seen]
+
+
+def test_prose_does_not_read_whole_lesson_for_a_not_sure_claim(monkeypatch):
+    out, calls = _prose_problems_run(monkeypatch, "partly")
+    assert out["reading"]["fell_back"] is False and "(chưa chắc)" in out["answer"]
+    assert calls.count("topi_chat_prose") == 2  # nháp + viết lại, không đọc cả buổi
+
+
+def test_no_whole_lesson_fallback_when_time_is_up(monkeypatch):
+    monkeypatch.setattr(chat, "FALLBACK_AFTER_SEC", 0)
+    monkeypatch.setattr(chat, "REWRITE_AFTER_SEC", 0)
+    out, calls = _prose_problems_run(monkeypatch, "no")
+    assert out["reading"]["fell_back"] is False and out["reading"]["fallback_skipped_for_time"] is True
+    assert calls == ["topi_chat_select", "topi_chat_prose", "topi_chat_verify"]  # không viết lại, không lùi

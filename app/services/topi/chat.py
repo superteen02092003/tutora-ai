@@ -143,6 +143,10 @@ def compact(profile: dict, read: list[str] | None = None) -> dict:
 
 
 TURN_WINDOW = 2
+# Backend chờ tutora-ai tối đa 90 giây (Tutora-Backend TopiChatClient). Một câu hỏi rộng từng chạy đủ 9 lượt gọi,
+# 104 giây, và app báo lỗi (máy ảo, 2026-12-12): quá các mốc này thì không lùi về cả buổi / không viết lại.
+FALLBACK_AFTER_SEC = 40
+REWRITE_AFTER_SEC = 60
 CITED = ("pupil", "tutor")  # ý phải có lượt trích chứng minh
 MAX_TRANSCRIPTS = 2
 
@@ -486,7 +490,7 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
             first["pupil_claims"] = sum(1 for x in sentences if x["kind"] in CITED)
             first["supported"] = sum(1 for x in sentences if x["kind"] in CITED and x.get("supported") == "yes")
         retried = False
-        if bad(sentences):
+        if bad(sentences) and time.monotonic() - t_start < REWRITE_AFTER_SEC:
             retried = True
             fb = "\n".join(f"- \"{x['text']}\" ({'không có mã lượt' if x['missing'] else x.get('supported')}): "
                            f"{x.get('why', '')}" for x in bad(sentences))
@@ -512,11 +516,17 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
             steps.append({"step": "topi_chat_verify", "sec": round(time.monotonic() - t0, 1),
                           "tokens_est": (len(VERIFY) + len(block)) // 4})
 
+    skipped_for_time = False
     mode, fell_back, pick_info = ("full" if read_mode == "full" or not read else "problems"), False, None
     if mode == "problems":
         ctx, pick_info = await problems_ctx()
         sentences, draft, retried = await draft_and_check(ctx)
-        if bad(sentences):  # chọn bài chưa đủ: đọc cả buổi
+        # chọn bài chưa đủ: đọc cả buổi. Văn xuôi giữ ý "partly" với "(chưa chắc)", nên chỉ lùi khi có ý sai
+        # hay thiếu lượt; không lùi khi đã quá FALLBACK_AFTER_SEC.
+        need = [x for x in bad(sentences) if not prose or x.get("supported") != "partly"]
+        if need and time.monotonic() - t_start >= FALLBACK_AFTER_SEC:
+            skipped_for_time = True
+        elif need:
             fell_back = True
             sentences, draft, retried = await draft_and_check(full_ctx())
     else:
@@ -551,7 +561,8 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
         "skills": draft.get("skills") or [],
         "unsure": draft.get("unsure", "") or "",
         "lessons_read": read,
-        "reading": {"mode": mode, "style": "prose" if prose else "typed", "fell_back": fell_back, "picked": (pick_info or {}).get("picked", []),
+        "reading": {"mode": mode, "style": "prose" if prose else "typed", "fell_back": fell_back,
+                    "fallback_skipped_for_time": skipped_for_time, "picked": (pick_info or {}).get("picked", []),
                     "whole_lesson": (pick_info or {}).get("whole_lesson", False),
                     "calls": usage["calls"], "prompt_tokens_est": usage["prompt_chars"] // 4,
                     "seconds": total, "steps": steps},
