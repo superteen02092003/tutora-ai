@@ -42,7 +42,7 @@ async def topi_chat(body: TopiChatRequest, gemini=Depends(get_gemini_client)) ->
             focus_lesson_id=body.focus_lesson_id,
             corrections=[c.model_dump() for c in body.corrections],
             history=[h.model_dump() for h in body.history],
-            model=s.topi_chat_model,
+            model=s.topi_chat_model, read_mode=s.topi_chat_read_mode,
         )
     except Exception as e:
         logger.exception("topi/chat thất bại (student=%s)", body.student_id)

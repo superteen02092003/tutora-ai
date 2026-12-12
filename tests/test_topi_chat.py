@@ -182,3 +182,93 @@ def test_problems_mode_reads_only_picked_problems_then_falls_back(monkeypatch):
     assert out["reading"]["mode"] == "problems" and out["reading"]["picked"] == ["P1-X1"]
     assert out["reading"]["fell_back"] is True and out["citation_check"]["dropped"] == 0
     assert out["reading"]["prompt_tokens_est"] > 0
+
+
+# --- chế độ agent: mô hình tự đọc bằng công cụ, văn xuôi tự do, mã lượt [L1:T4] ---
+from app.services.topi import chat_agent  # noqa: E402
+
+
+def _agent_lessons():
+    topi = _topi()
+    topi["map"]["problems"][0].update({"start_seg": 0, "end_seg": 5, "topic": "Thalès"})
+    return [{"lesson_id": "LESSON-A", "date": "2026-12-01", "topi": topi, "segments": SEGS}]
+
+
+def test_agent_tools_hide_real_lesson_ids_and_search_without_accents():
+    L = _agent_lessons()
+    prof = profile.build("x", L, titles={"H8.03": "Định lí Thalès"})
+    t = chat_agent.Tools(L, prof, {"H8.03": "Định lí Thalès"})
+    assert "LESSON-A" not in t.run("get_profile", {}) and "L1" in t.run("list_lessons", {})
+    hits = chat_agent.search(SEGS, "AD bang nam phan tam")
+    assert 4 in [h["turn"] for h in hits] and [h["turn"] for h in hits] == sorted(h["turn"] for h in hits)  # không dấu; theo thời gian
+    assert "[T4 " in t.run("read_turns", {"lesson": "L1", "from": 3, "to": 4}) and t.touched == ["LESSON-A"]
+    assert '"turn":1' in t.run("skill_errors", {"skill": "H8.03"})
+    assert t.run("read_turns", {"lesson": "L9"}).startswith("lỗi")
+    assert t.run("no_such_tool", {}).startswith("lỗi")
+
+
+def test_agent_sentences_take_marks_after_the_full_stop():
+    s = chat_agent.split_sentences("Em lập đúng AD [L1:T4]. Ở bài sau em sai. [L1:T1] Bạn nên ôn lại tỉ số.")
+    assert s == ["Em lập đúng AD [L1:T4].", "Ở bài sau em sai. [L1:T1]", "Bạn nên ôn lại tỉ số."]
+    out = chat_agent.to_sentences("Bạn nói sai rồi [L1:T2]. Em lập đúng AD [L1:T4][L1:T5].", {"L1": "A"}, {"A": SEGS})
+    assert out[0]["kind"] == "tutor" and out[1]["kind"] == "pupil"
+    assert [t["turn"] for t in out[1]["turns"]] == [4, 5] and "[" not in out[1]["text"]
+    # mô hình còn viết nhiều lượt trong một mã, hay một khoảng
+    assert chat_agent.parse_mark("[L3:T75,T77]") == [("L3", 75), ("L3", 77)]
+    assert chat_agent.parse_mark("[L3:T4-T5; L1:T9]") == [("L3", 4), ("L3", 5), ("L1", 9)]
+    two = chat_agent.to_sentences("Em đáp AD [L1:T4,T5].", {"L1": "A"}, {"A": SEGS})
+    assert [t["turn"] for t in two[0]["turns"]] == [4, 5] and "[" not in two[0]["text"]
+
+
+def test_agent_mode_reads_with_tools_then_verifies(monkeypatch):
+    seen = []
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        seen.append((feature, prompt))
+        if feature == "topi_chat_verify":
+            # ý về lượt #1 chưa chứng minh; ý về #4 đúng; ý về #5 chỉ đúng một phần
+            v = []
+            for line in (l for l in prompt.splitlines() if l.startswith("Ý ")):
+                i = int(line.split()[1].rstrip(":"))
+                v.append({"i": i, "supported": "no" if "BA" in line else "partly" if "DC" in line else "yes", "why": "x"})
+            return {"verdicts": v}
+        assert feature == "topi_chat_agent"
+        if "CÁC BƯỚC ĐÃ LÀM" not in prompt:
+            return {"actions": [{"tool": "search_lesson", "args": {"lesson": "L1", "query": "ad"}},
+                                {"tool": "read_turns", "args": {"lesson": "L1", "from": 0, "to": 5}}]}
+        assert "[T4 0:00:33] HS: ad bằng năm phần tám nhân ba" in prompt  # kết quả công cụ quay về mô hình
+        return {"answer": "Ở H8.03 em nói EC thay vì BA [L1:T1]. Em lập đúng AD bằng năm phần tám nhân ba [L1:T4]. "
+                          "Em tính DC xong hẳn [L1:T5]. Buổi L1 em làm khá; bạn cho em luyện thêm tỉ số.",
+                "skills": ["H8.03"]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Buổi 1/12 em sai gì?",
+                                  lessons=_agent_lessons(), read_mode="agent"))
+    assert set(out) >= {"answer", "citations", "lessons_read", "reading", "sentences", "citation_check"}
+    assert out["reading"]["mode"] == "agent" and out["reading"]["calls"] == 3  # 2 bước + verify
+    assert [x["tool"] for x in out["reading"]["tools"]] == ["search_lesson", "read_turns"]
+    assert out["lessons_read"] == ["LESSON-A"]
+    a = out["answer"]
+    assert "EC" not in a and "AD" in a and "(chưa chắc)" in a  # "no" bị bỏ, "partly" giữ lại với ghi chú
+    assert "H8.03" not in a and "L1" not in a and "[" not in a and "buổi 1/12" in a
+    c = out["citation_check"]
+    assert (c["pupil_claims"], c["supported"], c["dropped"], c["unsure_kept"]) == (3, 1, 1, 1)
+    assert [x["turn"] for x in out["citations"]] == [4, 5] and out["citations"][0]["lesson"] == "LESSON-A"
+
+
+def test_agent_must_answer_on_the_last_step(monkeypatch):
+    n = {"agent": 0}
+
+    async def fake(client, *, model, feature, system, prompt, **kw):
+        if feature == "topi_chat_verify":
+            return {"verdicts": []}
+        n["agent"] += 1
+        if "bước cuối" in prompt:
+            return {"answer": "Hồ sơ và bản ghi không cho thấy điều này."}
+        return {"actions": [{"tool": "get_profile", "args": {}}]}
+
+    monkeypatch.setattr("app.services.topi.chat.generate_json", fake)
+    out = asyncio.run(chat.answer(None, student_id="x", grade=8, question="Em có hay hỏi lại không?",
+                                  lessons=_agent_lessons(), read_mode="agent"))
+    assert n["agent"] == chat_agent.MAX_STEPS and out["answer"].startswith("Hồ sơ")
+    assert out["citation_check"]["pupil_claims"] == 0 and out["reading"]["calls"] == chat_agent.MAX_STEPS

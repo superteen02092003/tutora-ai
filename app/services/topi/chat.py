@@ -339,7 +339,13 @@ async def answer(client, *, student_id: str, grade: int | None, question: str, l
                  history: list[dict] | None = None, model: str = "gpt-6-luna",
                  read_mode: str = "problems") -> dict:
     """read_mode: "problems" = đọc mục lục buổi và lời nói của các bài liên quan (lùi về cả buổi khi
-    không chứng minh được); "full" = đọc cả bản ghi của buổi được hỏi."""
+    không chứng minh được); "full" = đọc cả bản ghi của buổi được hỏi; "agent" = mô hình tự đọc bằng
+    công cụ rồi viết văn xuôi tự do (chat_agent.py)."""
+    if read_mode == "agent":
+        from . import chat_agent  # nhập muộn: chat_agent dùng các hàm của module này
+        return await chat_agent.answer(client, student_id=student_id, grade=grade, question=question,
+                                       lessons=lessons, focus_lesson_id=focus_lesson_id,
+                                       corrections=corrections, history=history, model=model)
     titles = skill_titles(grade)
     prof = P.build(student_id, lessons, corrections, titles)
     transcripts = {L["lesson_id"]: L.get("segments") or [] for L in lessons}
