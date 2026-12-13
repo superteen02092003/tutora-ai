@@ -76,3 +76,20 @@ def test_a_failed_run_does_not_lose_the_lesson(monkeypatch):
     assert out["votes"]["runs"] == 2 and out["plan"]["gaps"][0]["votes"] == 2
     out, _ = _voted(monkeypatch, [RuntimeError("429"), RuntimeError("429"), _analysis([("H8.03", "focus", 1)])])
     assert out["votes"]["runs"] == 1 and out["plan"]["gaps"][0]["node"] == "H8.03"
+
+
+def test_the_pupil_is_not_blamed_where_the_tutor_may_be_wrong():
+    def chain():
+        return [{"seg": 10, "actor": "tutor", "move": "correction", "corrects": "nhầm dấu"},
+                {"seg": 12, "actor": "pupil", "move": "attempt", "correct": "partial", "what_wrong": "dấu", "corrects": ""},
+                {"seg": 20, "actor": "tutor", "move": "correction", "corrects": "quên hệ số"}]
+    rule, dropped = chain(), []
+    v2_lean.spare_pupil("P1", rule, [{"seg": 10, "what": "a² + 2ab − b²", "claimed": "", "sure": True}], dropped)
+    assert [m["corrects"] for m in rule] == ["", "", "quên hệ số"]  # the next exchange still counts
+    assert rule[1]["correct"] is None and rule[1]["unclear"] and len(dropped) == 2
+    unsure = chain()
+    v2_lean.spare_pupil("P1", unsure, [{"seg": 10, "what": "a² + 2ab − b²?", "claimed": "", "sure": False}], [])
+    assert unsure[0]["corrects"] == "" and unsure[1]["correct"] == "partial"
+    number = chain()
+    v2_lean.spare_pupil("P1", number, [{"seg": 10, "what": "3*16 = 30", "claimed": "3*16 = 30", "sure": True}], [])
+    assert number[0]["corrects"] == "" and number[1]["correct"] == "partial"  # a wrong number spoils its own turn only

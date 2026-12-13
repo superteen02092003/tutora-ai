@@ -64,3 +64,18 @@ def test_the_tutors_slip_never_reaches_the_tips_writer():
     out, _ = asyncio.run(v2.s4(llm, "m", [], [], {}, chains, [], SEGS))
     assert "nói sai dấu" not in seen["prompt"] and "tutor_errors" not in json.loads(seen["prompt"])
     assert out["tips"]["try_next"]["text"] == "Hỏi em: “Dấu của b³ là gì?”"
+
+
+def test_each_gap_brings_the_tutors_turns_near_it():
+    seen = {}
+
+    async def llm(client, **kw):
+        seen.update(kw)
+        return {}
+    chains = {"P1": {"chain": [{"seg": 0, "actor": "tutor", "move": "asks"}], "tutor_errors": []},
+              "P2": {"chain": [{"seg": 3, "actor": "tutor", "move": "sets_task"}], "tutor_errors": []}}
+    gaps = [{"title": "A", "mistake": "a", "role": "focus", "moments": [{"seg": 0}]},
+            {"title": "B", "mistake": "b", "role": "next", "moments": [{"seg": 3}]}]
+    asyncio.run(v2.s4(llm, "m", [], gaps, {}, chains, [], SEGS))
+    sent = json.loads(seen["prompt"])
+    assert sent["focus"]["tutor_segs"] == [0] and sent["other_gaps"][0]["tutor_segs"] == [3]

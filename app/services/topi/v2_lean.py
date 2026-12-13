@@ -17,6 +17,7 @@ from . import v2
 from .v2 import LLM
 
 VERSION = "topi-v2.0-r12e-lean"
+SPARE_TURNS = 4  # spare_pupil: how many turns a tutor's wrong rule spoils
 WINDOW_PROBLEMS = int(__import__("os").environ.get("TOPI_LEAN_WINDOW", "1"))  # problems per call; 1 = one call per problem
 WINDOW_SEGMENTS = 200
 
@@ -54,6 +55,27 @@ def windows(problems: list[dict], n_seg: int) -> list[list[dict]]:
     return out
 
 
+def spare_pupil(pid: str, chain: list[dict], terr: list[dict], dropped: list) -> None:
+    """Where the tutor may be the one who is wrong, the pupil gets no error for it. On G8-1211 the tutor misremembered
+    (a - b)², told the pupil it was "ngược" and gave in half a minute later; all eight analyses that named the skill
+    used that exchange as the pupil's mistake, though job B had often flagged the formula (three blind Opus readings
+    and the transcript, 2026-12-13). An unsure flag counts for its own turn: when it is not clear who is wrong, nobody is
+    blamed. Only a SURE wrong RULE spoils the exchange it starts (the next SPARE_TURNS turns): with unsure ones too, a
+    clear "-2 + 3" of the pupil's was lost. Rule 8b of the chain prompt covers the rest of the exchange."""
+    for e in terr:
+        reach = SPARE_TURNS if e.get("sure") and not (e.get("claimed") or "").strip() else 0
+        for m in chain:
+            if not 0 <= m["seg"] - e["seg"] <= reach:
+                continue
+            blamed = (m.get("corrects") or "").strip() or (m["actor"] == "pupil" and m.get("correct") in (False, "partial"))
+            if not blamed:
+                continue
+            m["corrects"] = ""
+            if m["actor"] == "pupil":
+                m["correct"], m["unclear"], m["what_wrong"] = None, True, ""
+            dropped.append({"step": "S2", "label": f"{pid}@{m['seg']}", "reason": "tutor_may_be_wrong_here"})
+
+
 async def s2_lean(llm: LLM, model: str, segments: list[dict], grade: Optional[int], problems: list[dict],
                   concurrency: int = 6) -> tuple[dict, list]:
     known = skill_map.by_id()
@@ -80,6 +102,7 @@ async def s2_lean(llm: LLM, model: str, segments: list[dict], grade: Optional[in
             lo, hi = p["start_seg"], min(len(segments), p["end_seg"] + 3) - 1
             chain = v2._check_chain(p["id"], x.get("chain") or [], x.get("unclear") or [], lo, hi, segments, known, dropped)
             terr = v2._check_tutor_errors(p["id"], x.get("tutor_errors") or [], lo, hi + 1, segments, dropped)
+            spare_pupil(p["id"], chain, terr, dropped)
             chains[p["id"]] = {"chain": chain, "tutor_errors": terr}
     await asyncio.gather(*(one(w) for w in windows(problems, len(segments))))
     return chains, dropped
