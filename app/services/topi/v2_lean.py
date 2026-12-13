@@ -9,12 +9,16 @@ prompt was 20 times the transcript. Here:
 The code checks (_check_chain, _check_tutor_errors, verify_statuses, derive_help, rank, apply_rulebook) are v2's.
 """
 import asyncio
+import logging
+import re
 from typing import Optional
 
 from . import minutes, skill_map
 from .llm import generate_json
 from . import v2
 from .v2 import LLM
+
+logger = logging.getLogger(__name__)
 
 VERSION = "topi-v2.0-r12e-lean"
 SPARE_TURNS = 4  # spare_pupil: how many turns a tutor's wrong rule spoils
@@ -137,13 +141,46 @@ async def _finish(a: dict, segments: list[dict], model: str, llm: LLM) -> dict:
     (written, d4), (mins, d5) = await asyncio.gather(
         v2.s4(llm, model, probs, shown + a["plan"]["watch"], synth, a["chains"], homework, segments),
         minutes.write(llm, model, segments, probs, shown, homework, v2._segs(segments, 0, len(segments))))
+    for i, g in enumerate(shown):
+        g["rank"] = i + 1  # a voted gap brings the rank of its own run; the app sorts by it
+        if g.get("names"):
+            # The app shows the title as it is; older builds know no "names".
+            g["title"] = "Chưa chắc: " + " hoặc ".join(short_name(x["title"]) for x in g["names"])
     out = {"version": VERSION, "model": model, "map": a["map"], "chains": a["chains"], "synthesis": synth,
            "plan": dict(a["plan"], check=written["check"]),
            "tutor_errors": a["tutor_errors"], "habits": synth.get("habits"), "slips": synth.get("slips"),
            "report": {"zalo": written["zalo"]}, "minutes": mins, "tips": written["tips"], "dropped": a["dropped"] + d4 + d5}
     if a.get("votes"):
         out["votes"] = a["votes"]
-    return v2.apply_rulebook(out, segments)
+        # The app reads the plan, not the votes: it says so when fewer analyses than planned were made.
+        out["plan"]["runs"] = {"read": a["votes"]["runs"], "asked": a["votes"]["asked"]}
+    v2.apply_rulebook(out, segments)
+    for g in out["plan"]["gaps"]:
+        if g.get("names"):
+            g["node"], g["level"] = None, "open"  # an open name counts for no skill in the pupil's profile
+            g.pop("star", None)
+    return out
+
+
+def short_name(title: str) -> str:
+    """A skill name without its bracketed detail, first letter small unless it is a formula or a name."""
+    s = re.split(r"\s*[(:;]", title.strip(), maxsplit=1)[0] or title.strip()
+    return s[:1].lower() + s[1:]
+
+
+def _open_gap(runs: list[dict]) -> Optional[dict]:
+    """Two runs or more each saw a first gap, but not the same one and not at the same moment: show the two best
+    supported as one gap with an open name instead of an empty screen (S39). Where most runs saw none, none is shown."""
+    firsts = [g for x in runs for g in x["plan"]["gaps"] if g["role"] == "focus"]
+    best: dict = {}
+    for g in sorted(firsts, key=lambda g: (-(g.get("episodes") or 0), -len(g.get("moments") or []))):
+        best.setdefault(g["node"], g)
+    if len(firsts) < 2 or len(best) < 2:
+        return None
+    a, b = list(best.values())[:2]
+    moments = sorted(a["moments"] + [m for m in b["moments"] if m not in a["moments"]], key=lambda m: m.get("seg") or 0)
+    return dict(a, role="focus", votes=2, moments=moments, names=[{"node": g["node"], "title": g["title"]} for g in (a, b)],
+                mistake=" ".join(x if x.endswith((".", "?", "!")) else x + "." for x in (a["mistake"].strip(), b["mistake"].strip()) if x))
 
 
 def _rebase(gaps: list[dict], chains: dict) -> None:
@@ -166,11 +203,18 @@ async def run_voted(client, segments: list[dict], grade: Optional[int], *, model
     """The lesson analysed n times; a gap stands when most runs found it at the same moment, and only then are the
     report, tips and minutes written, once, from the gaps that stand. Measured 2026-12-13, how often two
     independent analyses name the same first gap: G8-1208 48% with one run, 100% with three; G8-1211, where one sign
-    error fits three skills, 19% and 22%. A run that fails is left out; with one left, it stands alone."""
+    error fits three skills, 19% and 22%. A run that fails is tried once
+    more, then left out (plan.runs says how many were made); with one left, it stands alone."""
     if n <= 1:
         return await run(client, segments, grade, model=model, llm=llm)
     got = await asyncio.gather(*(_analyse(client, segments, grade, model, llm) for _ in range(n)), return_exceptions=True)
     runs = [x for x in got if isinstance(x, dict)]
+    for _ in range(n - len(runs)):
+        # One more try for each analysis that failed (a lost connection), one at a time: a vote of one is no vote.
+        try:
+            runs.append(await _analyse(client, segments, grade, model, llm))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("topi v2: một lần đọc thất bại hai lần (%s)", type(e).__name__)
     if not runs:
         raise next(x for x in got if isinstance(x, BaseException))
     if len(runs) == 1:
@@ -184,6 +228,17 @@ async def run_voted(client, segments: list[dict], grade: Optional[int], *, model
     # (Khanh, 2026-12-13: only what at least two runs found).
     alone = [dict(g, role="watch") for g in out["plan"]["gaps"] if g["votes"] < 2]
     out["plan"]["gaps"] = [g for g in out["plan"]["gaps"] if g["votes"] >= 2]
+    if not any(g["role"] == "focus" for g in out["plan"]["gaps"]):
+        # The vote can leave a lesson with no first gap although the runs agree that there is one (G8-1211, 2 of 5).
+        first = next((g for g in out["plan"]["gaps"] if g["role"] == "next" and not g.get("far_below")), None)
+        if first:
+            first["role"] = "focus"
+            out["plan"]["gaps"].sort(key=lambda g: g is not first)
+        elif not any(g["role"] == "next" for g in out["plan"]["gaps"]) and (g := _open_gap(runs)):
+            _rebase([g], out["chains"])
+            named = {x["node"] for x in g["names"]}
+            out["plan"]["gaps"] = [g] + [x for x in out["plan"]["gaps"] if x["node"] not in named]
+            alone = [x for x in alone if x["node"] not in named]
     shown = {g["node"] for g in out["plan"]["gaps"]}
     out["plan"]["watch"] = alone + [g for g in out["plan"]["watch"] if g["node"] not in shown | {a["node"] for a in alone}]
     out["votes"] = {"runs": len(runs), "need": 2, "asked": n,

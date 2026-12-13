@@ -591,8 +591,8 @@ Output ONE JSON object:
  "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
-- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks, with a deadline only if one is given (say nothing about a missing deadline); if no homework, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well (best: how the child learns, for example asks about what they do not understand; not a formula they have drilled), then "Con cần luyện thêm phần …" with the NAME of the focus topic as a parent knows it from the school book (for example "hằng đẳng thức", "phân tích đa thức thành nhân tử") and at most one plain reason ("con còn hay nhầm dấu"). A parent cannot follow a worked step: no numbers, letters, formulas or steps of an exercise (wrong: "con đổi x cộng ba thành x cộng một phẩy năm"). With no focus: only what was done well. The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
-- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. The two must help with two DIFFERENT things, at two different moments. try_next.text works on "focus" (or, without one, the first of "other_gaps"), at one of its "tutor_segs": a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". talk_more.text works on the NEXT gap, the first of "other_gaps" that try_next did not take, at one of its "tutor_segs"; the question is asked in the way of one teaching skill this lesson showed little of, another than did_well's (its code in "skill"), and then what the pupil gains. Only when there is no second gap: a question that grows that teaching skill on another topic of the lesson than try_next's.
+- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks, with a deadline only if one is given (say nothing about a missing deadline); if no homework, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well (best: how the child learns, for example asks about what they do not understand; not a formula they have drilled), then "Con cần luyện thêm phần …" with the NAME of the focus topic as a parent knows it from the school book (for example "hằng đẳng thức", "phân tích đa thức thành nhân tử") and at most one plain reason ("con còn hay nhầm dấu"). A parent cannot follow a worked step: no numbers, letters, formulas or steps of an exercise (wrong: "con đổi x cộng ba thành x cộng một phẩy năm"). With no focus, or a focus that has "skill_unsure": only what was done well, no topic to practise (nobody knows yet which one it is). The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
+- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. The two must help with two DIFFERENT things, at two different moments. try_next.text works on "focus" (or, without one, the first of "other_gaps"), at one of its "tutor_segs": a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". When "focus" has "skill_unsure" (two possible causes), the question must tell the two apart: after the pupil's answer the tutor knows which one it is; then "Câu này cho bạn biết em vướng ở " + the two causes in plain words. talk_more.text works on the NEXT gap, the first of "other_gaps" that try_next did not take, at one of its "tutor_segs"; the question is asked in the way of one teaching skill this lesson showed little of, another than did_well's (its code in "skill"), and then what the pupil gains. Only when there is no second gap: a question that grows that teaching skill on another topic of the lesson than try_next's.
 - Never write a segment number ("đoạn 14"): the app shows the time itself.
 - In tips write formulas with real superscripts and signs: a² − b², (a − b)³. No "^", no "*".
 TEACHING SKILLS (code · Vietnamese name · sign in the lesson · reason; teaching-skill-map.md, 2026-12-13):
@@ -630,9 +630,13 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
         """The tutor's turns at the gap's moments: where a question about this gap belongs."""
         at = {m.get("seg") for m in g.get("moments") or []}
         return sorted({c["seg"] for c in cands if any(isinstance(a, int) and abs(a - c["seg"]) <= 2 for a in at)})[:8]
+    def brief(g: dict) -> dict:
+        """What the writer gets of a gap. An open name (S39) goes as two possibilities, never as one skill."""
+        open_name = {"skill_unsure": [x["title"] for x in g["names"]]} if g.get("names") else {"skill": g["title"]}
+        return {**open_name, "mistake": g["mistake"], "tutor_segs": near(g)}
     payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
-               "focus": next(({"skill": g["title"], "mistake": g["mistake"], "tutor_segs": near(g)} for g in gaps if g["role"] == "focus"), None),
-               "other_gaps": [{"skill": g["title"], "mistake": g["mistake"], "tutor_segs": near(g)} for g in shown if g["role"] != "focus"],
+               "focus": next((brief(g) for g in gaps if g["role"] == "focus"), None),
+               "other_gaps": [brief(g) for g in shown if g["role"] != "focus"],
                "to_check": [{"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "check"],
                "habits": [h.get("what") for h in synth.get("habits") or []],
                "homework": [{"task": t.get("task"), "due": t.get("due")} for t in homework],
@@ -647,7 +651,8 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     for k in ("did_well", "try_next", "talk_more"):
         v = (out.get("tips") or {}).get(k) or {}
         if isinstance(v, dict) and v.get("text") and v.get("seg") in cand_segs:
-            tips[k] = {"text": tidy(clean(v["text"])), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
+            text = re.sub(r"[,;]?\s*hãy hỏi[^.:“]{0,30}:\s*Hỏi em:", ". Hỏi em:", tidy(clean(v["text"])))  # "hãy hỏi: Hỏi em:"
+            tips[k] = {"text": text, "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
                        "t": cand_segs[v["seg"]]["t"]}
             code = str(v.get("skill") or "").strip().upper()
             if k != "try_next" and code in TEACHING_SKILLS:
@@ -729,12 +734,19 @@ def vote(runs: list[dict], need: Optional[int] = None) -> dict:
                 if pinfo.get(r.split("#")[0]) == g["node"]:
                     votes_n[g["node"]] += 0.5
         node = votes_n.most_common(1)[0][0]
+        # S39, 2026-12-13: runs that meet at one moment but file it under different skills agree on WHERE the pupil is
+        # stuck, not on WHAT. With no code given by `need` runs the gap keeps the two likeliest names, open.
+        named = len({k for k, g in c["items"] if g["node"] == node}) >= need
+        names = [] if named else [{"node": x, "title": next(g.get("title") or x for _, g in c["items"] if g["node"] == x)}
+                                  for x, _ in votes_n.most_common(2)]
         shown_runs = {k for k, g in c["items"] if g["role"] in ("focus", "next")}
         if len(rs) < need or not shown_runs:
             best = max((g for _, g in c["items"]), key=lambda g: len(g.get("moments") or []))
-            checks.append(dict(best, node=node, role="check", votes=len(rs)))
+            checks.append(dict(best, node=node, role="check", votes=len(rs), **({"names": names} if len(names) > 1 else {})))
             continue
         best = max((g for _, g in c["items"] if g["node"] == node), key=lambda g: len(g.get("moments") or []))
+        if len(names) > 1:
+            best = dict(best, names=names)
         gaps.append(dict(best, votes=len(rs), _focus=sum(1 for _, g in c["items"] if g["role"] == "focus"),
                          _moments=len({round(t) for t in c["t"]})))
     gaps.sort(key=lambda g: (-g["_focus"], -g["votes"], -g["_moments"]))

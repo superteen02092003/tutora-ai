@@ -85,7 +85,7 @@ async def write(llm, model: str, segments: list[dict], problems: list[dict], gap
                 seg_json: str) -> tuple[Optional[dict], list]:
     dropped: list = []
     payload = {"problems": [{"topic": p.get("topic"), "from": p.get("start_seg"), "to": p.get("end_seg")} for p in problems],
-               "gaps": [{"skill": g.get("title"), "mistake": g.get("mistake")} for g in gaps],
+               "gaps": [{"skill": " / ".join(x["title"] for x in g["names"]) if g.get("names") else g.get("title"), "mistake": g.get("mistake")} for g in gaps],
                "homework": [{"task": t.get("task"), "due": t.get("due"), "seg": t.get("seg")} for t in homework]}
     out = await llm(None, model=model, feature="topi2_minutes", system=SYSTEM, temperature=0.2,
                     prompt=f"{json.dumps(payload, ensure_ascii=False)}\n\nĐoạn:\n{seg_json}")
