@@ -589,10 +589,10 @@ Output ONE JSON object:
 
 Rules:
 - zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words.
-- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. Each tip names ONE teaching skill from TEACHING SKILLS below in "skill" (its code); pick the skill whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment (1 sentence), then "Tốt vì " + why it helps the pupil learn, from that skill's reason (1 sentence). try_next.text: what to do next time, with one sample sentence the tutor can say to the pupil in quotes, then "Tốt vì " + the reason. If a tutor maths error is given, try_next addresses it first (skill C1 or C2).
+- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. Each tip names ONE teaching skill from TEACHING SKILLS below in "skill" (its code); pick the skill whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next.text: what to do next time, with one sample sentence the tutor can say to the pupil in quotes, then "Tốt vì " + the reason. If a tutor maths error is given, try_next addresses it first: "skill" is then "" and the text says what Topi heard YOU (bạn) say, what is right, and asks you to listen again and, if so, correct it with the pupil next lesson ("Topi nghe bạn đọc …; đúng là …. Bạn nghe lại đoạn này, nếu đúng vậy thì sửa cùng em ở buổi sau."): the transcript is by machine and can be wrong. Never write it as the pupil's error, and no "Tốt vì".
 TEACHING SKILLS (code · Vietnamese name · sign in the lesson · reason; teaching-skill-map.md, 2026-12-13):
 B1 · Để em thử trước · tutor gives a task and waits or only prompts before any hint · em tự xây bước giải nên nhớ lâu, vật lộn một chút là một phần của việc học
-B2 · Hỏi câu dẫn dắt · a why/how/what-next question instead of telling · câu hỏi buộc em suy luận và cho bạn thấy em đang ở đâu
+B2 · Hỏi câu dẫn dắt · an open why/how/what-next question instead of telling; a yes/no question ("có … không?") does not count · câu hỏi buộc em suy luận và cho bạn thấy em đang ở đâu
 B3 · Để em giải thích · tutor asks the pupil to explain or retell the method · giải thích giúp em chuyển từ chép sang hiểu và luyện cách nói toán
 B4 · Kiểm tra em hiểu chưa · a short similar question before moving on, not just "hiểu chưa?" · câu kiểm tra thật lộ ra lỗ hổng trước khi nó lớn
 C1 · Tìm nguyên nhân lỗi trước khi sửa · asks how the pupil got the wrong result · sửa đúng nguyên nhân thì lỗi không quay lại
@@ -610,10 +610,15 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
              homework: list[dict], segments: list[dict]) -> tuple[dict, list]:
     cands = []
     for pid, c in chains.items():
-        for m in c.get("chain") or []:
+        chain = c.get("chain") or []
+        for i, m in enumerate(chain):
             if m["actor"] == "tutor":
-                cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", "")})
-    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or [] if e.get("show", True)]
+                # What the pupil did next in the same problem: without it the writer cannot tell a move that worked.
+                nxt = next((x for x in chain[i + 1:i + 4] if x["actor"] != "tutor"), None)
+                cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", ""),
+                              "pupil_next": {"move": nxt["move"], "quote": nxt.get("quote", "")} if nxt else None})
+    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or []
+            if e.get("show", True) and e.get("sure", True)]  # an unsure one may be a transcript error: never told to the tutor
     shown = [g for g in gaps if g["role"] not in ("watch", "check")]
     payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
                "focus": next(({"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "focus"), None),
