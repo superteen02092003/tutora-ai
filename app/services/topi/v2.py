@@ -589,7 +589,7 @@ Output ONE JSON object:
  "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
-- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words. The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
+- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks, with a deadline only if one is given (say nothing about a missing deadline); if no homework, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then "Con cần luyện thêm phần …" with the NAME of the focus topic as a parent knows it from the school book (for example "hằng đẳng thức", "phân tích đa thức thành nhân tử") and at most one plain reason ("con còn hay nhầm dấu"). A parent cannot follow a worked step: no numbers, letters, formulas or steps of an exercise (wrong: "con đổi x cộng ba thành x cộng một phẩy năm"). With no focus: only what was done well. The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
 - tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. try_next.text works on the focus gap (or the first other gap): a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". talk_more.text helps the tutor grow ONE teaching skill this lesson showed little of, another than did_well's (its code in "skill"): when to use it, the question, and what the pupil gains.
 - Never write a segment number ("đoạn 14"): the app shows the time itself.
 - In tips write formulas with real superscripts and signs: a² − b², (a − b)³. No "^", no "*".
@@ -678,7 +678,7 @@ def _secs(t) -> float:
 
 def vote(runs: list[dict], need: Optional[int] = None) -> dict:
     """r7c: keep a gap shown in at least `need` of the runs (default: a majority). Gaps of different runs are the SAME
-    gap when they cite a moment within ±20 s of each other, whatever skill code each run gave it: Luna filed the same
+    gap when they have the same skill code, or cite a moment within ±20 s of each other under codes no single run lists apart: Luna filed the same
     error under N8.08 in one run and N9.04 in another (H9HG, round 7b), so a vote by code found no majority. A cluster
     is shown if it is in `need` runs and shown (not watch) in at least one; its code is the most frequent; the focus
     is the cluster with most focus votes, then most runs, then most moments. A tutor error is kept if a sure, shown
@@ -690,10 +690,19 @@ def vote(runs: list[dict], need: Optional[int] = None) -> dict:
     def ts(g):
         return [m.get("t_s") if m.get("t_s") is not None else _secs(m.get("t")) for m in g.get("moments") or []]
     clusters: list[dict] = []
+    nodes = [{g["node"] for g in list(r["plan"]["gaps"]) + list(r["plan"].get("watch") or [])} for r in runs]
+
+    def same_gap(c, k, g, tg) -> bool:
+        # 2026-12-13: two skills that one run lists apart are two gaps, even when one moment shows both. "Any shared
+        # moment" alone swallowed N8.07 into N8.05 on G8-1211 although all three runs had named both.
+        if any(g["node"] in nodes[j] or x["node"] in nodes[k] for j, x in c["items"]):
+            return False
+        return any(abs(a - b) <= 20 for a in tg for b in c["t"])
     for k, r in enumerate(runs):
         for g in list(r["plan"]["gaps"]) + list(r["plan"].get("watch") or []):
             tg = ts(g)
-            hit = next((c for c in clusters if any(abs(a - b) <= 20 for a in tg for b in c["t"])), None)
+            hit = (next((c for c in clusters if any(x["node"] == g["node"] for _, x in c["items"])), None)
+                   or next((c for c in clusters if same_gap(c, k, g, tg)), None))
             if hit is None:
                 hit = {"t": [], "items": []}
                 clusters.append(hit)

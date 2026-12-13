@@ -58,7 +58,8 @@ async def run_v2(body: TopiRunV2Request, gemini=Depends(get_gemini_client)) -> d
     if not segs:
         raise HTTPException(status_code=400, detail="Transcript không có đoạn nào")
     try:
-        out = await v2_lean.run(gemini, segs, body.grade, model=get_settings().topi_v2_model)
+        s = get_settings()
+        out = await v2_lean.run_voted(gemini, segs, body.grade, model=s.topi_v2_model, n=s.topi_v2_runs)
     except Exception as e:
         logger.exception("topi/run-v2 thất bại (lesson=%s)", body.lesson_id)
         raise HTTPException(status_code=502, detail=f"Topi v2 thất bại: {e}")

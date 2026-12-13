@@ -182,6 +182,11 @@ def test_vote_keeps_majority_gaps_and_focus():
     out = v2.vote([r([("N8.08", "focus", "0:02:15")]), r([("N9.15", "focus", "0:18:26")]), r([("N9.04", "next", "0:02:28")])])
     assert [(g["role"], g["votes"]) for g in out["plan"]["gaps"]][0] == ("focus", 2)
 
+    # 2026-12-13: two skills every run lists apart stay two gaps, though one moment shows both
+    both = r([("N8.05", "focus", "0:26:34"), ("N8.07", "next", "0:26:40")])
+    out = v2.vote([both, both, r([("N8.05", "focus", "0:54:10"), ("N8.07", "next", "0:21:21")])])
+    assert [(g["node"], g["votes"]) for g in out["plan"]["gaps"]] == [("N8.05", 3), ("N8.07", 3)]
+
 
 def test_rank_shows_one_skill_once():
     synth = {"misunderstandings": [

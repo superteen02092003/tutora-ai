@@ -26,3 +26,53 @@ def test_s2_lean_checks_each_problem_like_v2():
     assert [m["seg"] for m in chains["X1"]["chain"]] == [1]
     assert [e["seg"] for e in chains["X2"]["tutor_errors"]] == [5] and chains["X2"]["tutor_errors"][0]["show"]
     assert any(d["reason"] == "speaker_move_or_seg" for d in dropped)
+
+
+FAR = [dict(x, start=i * 60) for i, x in enumerate(SEGS)]  # a minute apart: two turns are two moments
+
+
+def _analysis(gaps, pid="P1"):
+    """One run's analysis: gaps as (node, role, seg)."""
+    chain = [{"seg": s, "actor": "pupil", "move": "attempt", "correct": False, "quote": "x"} for _, _, s in gaps]
+    rows = [{"node": n, "title": n, "mistake": f"{n}?", "role": role, "refs": [f"{pid}#{i}"],
+             "moments": [{"seg": s, "t": v2_lean.v2._t(FAR[s]["start"])}]} for i, (n, role, s) in enumerate(gaps)]
+    return {"map": {"problems": [{"id": pid, "phase": "practise", "topic": "t"}], "homework_tasks": []},
+            "chains": {pid: {"chain": chain, "tutor_errors": []}}, "synthesis": {}, "tutor_errors": [], "dropped": [],
+            "plan": {"gaps": rows, "watch": []}}
+
+
+def _voted(monkeypatch, results, n=3):
+    queue, wrote = list(results), []
+
+    async def analyse(*_):
+        x = queue.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    async def llm(client, *, feature, prompt, **_):
+        wrote.append((feature, prompt))
+        return {"summary": "Ôn."} if feature == "topi2_minutes" else {"zalo": {"content": "a", "notes": "b"}}
+    monkeypatch.setattr(v2_lean, "_analyse", analyse)
+    return asyncio.run(v2_lean.run_voted(None, FAR, 8, model="m", n=n, llm=llm)), wrote
+
+
+def test_texts_are_written_once_from_the_gaps_two_runs_agree_on(monkeypatch):
+    out, wrote = _voted(monkeypatch, [_analysis([("N5.06", "focus", 5)], "A"), _analysis([("H8.03", "focus", 1)], "B"),
+                                      _analysis([("H8.03", "focus", 1)], "C")])
+    first = out["plan"]["gaps"][0]
+    assert (first["node"], first["role"], first["votes"]) == ("H8.03", "focus", 2)
+    assert [g["node"] for g in out["plan"]["gaps"]] == ["H8.03"]  # one run alone saw N5.06: kept, not shown
+    assert [(g["node"], g["role"]) for g in out["plan"]["watch"]] == [("N5.06", "watch")]
+    assert out["votes"]["runs"] == 3 and len(out["votes"]["each"]) == 3
+    assert sorted(f for f, _ in wrote) == ["topi2_minutes", "topi2_write"]
+    assert all("H8.03?" in p for _, p in wrote)
+    stored = {f"{pid}#{k}" for pid, c in out["chains"].items() for k in range(len(c["chain"]))}
+    assert first["refs"] and set(first["refs"]) <= stored
+
+
+def test_a_failed_run_does_not_lose_the_lesson(monkeypatch):
+    out, _ = _voted(monkeypatch, [RuntimeError("429"), _analysis([("H8.03", "focus", 1)]), _analysis([("H8.03", "focus", 1)])])
+    assert out["votes"]["runs"] == 2 and out["plan"]["gaps"][0]["votes"] == 2
+    out, _ = _voted(monkeypatch, [RuntimeError("429"), RuntimeError("429"), _analysis([("H8.03", "focus", 1)])])
+    assert out["votes"]["runs"] == 1 and out["plan"]["gaps"][0]["node"] == "H8.03"

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Đổi qua env; model gemini-* vẫn chạy (khi đó nên để thinking "high").
     topi_evidence_model: str = "gpt-6-luna"
     topi_write_model: str = "gpt-6-luna"
+    topi_v2_runs: int = 3  # /topi/run-v2: phân tích mấy lần; lỗ hổng phải có ở ít nhất 2 lần. 1 = không bỏ phiếu
     topi_v2_model: str = "gpt-6-luna"  # /topi/run-v2 (bản r12e, một bài mỗi lần gọi: TOPI_LEAN_WINDOW=1)
     topi_chat_model: str = "gpt-6-luna"
     topi_chat_style: str = "prose"  # văn xuôi tự do có mã lượt (chat.PROSE), Khanh 2026-12-12; "typed" = các ý có loại (bản cũ)

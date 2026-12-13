@@ -85,7 +85,8 @@ async def s2_lean(llm: LLM, model: str, segments: list[dict], grade: Optional[in
     return chains, dropped
 
 
-async def run(client, segments: list[dict], grade: Optional[int], *, model: str, llm: LLM = generate_json) -> dict:
+async def _analyse(client, segments: list[dict], grade: Optional[int], model: str, llm: LLM) -> dict:
+    """S1-S3 and the code's ranking: what happened and which gaps it shows. No text for anyone yet."""
     full_list = skill_map.prompt_list(grade)
     short_list = compact_nodes(grade)
 
@@ -101,13 +102,67 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
     d2 += v2.derive_help(chains)
     synth, d3 = await v2.s3(llm, model, probs, chains, compact=True)
     gaps = v2.rank(synth, chains, segments, grade)
-    shown = [g for g in gaps if g["role"] != "watch"]
-    (written, d4), (mins, d5) = await asyncio.gather(
-        v2.s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments),
-        minutes.write(llm, model, segments, probs, shown, lesson_map["homework_tasks"], v2._segs(segments, 0, len(segments))))
     terr = [dict(e, t=v2._t(segments[e["seg"]].get("start", 0)), problem=pid) for pid, c in chains.items() for e in c.get("tutor_errors") or []]
-    return v2.apply_rulebook({"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
-                              "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
-                                       "check": written["check"]},
-                              "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
-                              "report": {"zalo": written["zalo"]}, "minutes": mins, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4 + d5}, segments)
+    return {"map": lesson_map, "chains": chains, "synthesis": synth, "tutor_errors": terr, "dropped": d1 + d2 + d3,
+            "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"]}}
+
+
+async def _finish(a: dict, segments: list[dict], model: str, llm: LLM) -> dict:
+    """The texts, written once from the gaps that stand."""
+    probs = [p for p in a["map"]["problems"] if p.get("phase") != "off_topic"]
+    homework, synth, shown = a["map"]["homework_tasks"], a["synthesis"], a["plan"]["gaps"]
+    (written, d4), (mins, d5) = await asyncio.gather(
+        v2.s4(llm, model, probs, shown + a["plan"]["watch"], synth, a["chains"], homework, segments),
+        minutes.write(llm, model, segments, probs, shown, homework, v2._segs(segments, 0, len(segments))))
+    out = {"version": VERSION, "model": model, "map": a["map"], "chains": a["chains"], "synthesis": synth,
+           "plan": dict(a["plan"], check=written["check"]),
+           "tutor_errors": a["tutor_errors"], "habits": synth.get("habits"), "slips": synth.get("slips"),
+           "report": {"zalo": written["zalo"]}, "minutes": mins, "tips": written["tips"], "dropped": a["dropped"] + d4 + d5}
+    if a.get("votes"):
+        out["votes"] = a["votes"]
+    return v2.apply_rulebook(out, segments)
+
+
+def _rebase(gaps: list[dict], chains: dict) -> None:
+    """A voted gap may come from another run, whose problem ids are not the ones stored: point its refs at the stored
+    chains, by the turn of each moment (the chat and the star rule follow refs). A moment they do not hold has no ref."""
+    at: dict = {}
+    for pid, c in chains.items():
+        for k, m in enumerate(c.get("chain") or []):
+            at.setdefault(m.get("seg"), f"{pid}#{k}")
+    for g in gaps:
+        g["refs"] = list(dict.fromkeys(at[m["seg"]] for m in g.get("moments") or [] if m.get("seg") in at))
+
+
+async def run(client, segments: list[dict], grade: Optional[int], *, model: str, llm: LLM = generate_json) -> dict:
+    return await _finish(await _analyse(client, segments, grade, model, llm), segments, model, llm)
+
+
+async def run_voted(client, segments: list[dict], grade: Optional[int], *, model: str, n: int = 3,
+                    llm: LLM = generate_json) -> dict:
+    """The lesson analysed n times; a gap stands when most runs found it at the same moment, and only then are the
+    report, tips and minutes written, once, from the gaps that stand. Measured 2026-12-13, how often two
+    independent analyses name the same first gap: G8-1208 48% with one run, 100% with three; G8-1211, where one sign
+    error fits three skills, 19% and 22%. A run that fails is left out; with one left, it stands alone."""
+    if n <= 1:
+        return await run(client, segments, grade, model=model, llm=llm)
+    got = await asyncio.gather(*(_analyse(client, segments, grade, model, llm) for _ in range(n)), return_exceptions=True)
+    runs = [x for x in got if isinstance(x, dict)]
+    if not runs:
+        raise next(x for x in got if isinstance(x, BaseException))
+    if len(runs) == 1:
+        return await _finish(dict(runs[0], votes={"runs": 1, "need": 1, "asked": n}), segments, model, llm)
+    for x in runs:
+        for e in x["tutor_errors"]:
+            e["_t"] = segments[e["seg"]].get("start", 0)
+    out = v2.vote(runs, need=2)
+    _rebase(out["plan"]["gaps"], out["chains"])
+    # v2.vote keeps a gap only one run saw as "to check"; the app lists every plan gap, so it goes to watch here
+    # (Khanh, 2026-12-13: only what at least two runs found).
+    alone = [dict(g, role="watch") for g in out["plan"]["gaps"] if g["votes"] < 2]
+    out["plan"]["gaps"] = [g for g in out["plan"]["gaps"] if g["votes"] >= 2]
+    shown = {g["node"] for g in out["plan"]["gaps"]}
+    out["plan"]["watch"] = alone + [g for g in out["plan"]["watch"] if g["node"] not in shown | {a["node"] for a in alone}]
+    out["votes"] = {"runs": len(runs), "need": 2, "asked": n,
+                    "each": [[{"node": g["node"], "role": g["role"]} for g in x["plan"]["gaps"]] for x in runs]}
+    return await _finish(out, segments, model, llm)
