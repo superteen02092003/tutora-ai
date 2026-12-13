@@ -67,3 +67,58 @@ class TopiRunResponse(BaseModel):
     plan: Optional[dict[str, Any]] = None
     tips: Optional[dict[str, Any]] = None
     errors: dict[str, str] = Field(default_factory=dict)
+
+
+class TopiChatLesson(BaseModel):
+    """Một buổi của học sinh: kết quả Topi v2 đã lưu và bản ghi của buổi đó."""
+    lesson_id: str
+    date: str
+    duration_sec: Optional[int] = None
+    topi: dict[str, Any] = Field(default_factory=dict)
+    segments: list[Segment] = Field(default_factory=list)
+
+
+class TopiChatCorrection(BaseModel):
+    """Sự kiện sửa của gia sư: not_a_gap | add_gap (bản gốc của Topi vẫn giữ)."""
+    lesson: str
+    skill: str
+    kind: Literal["not_a_gap", "add_gap"]
+    by: Optional[str] = None
+    at: Optional[str] = None
+    note: Optional[str] = None
+
+
+class TopiChatTurn(BaseModel):
+    """Một lượt hỏi đáp trước trong cuộc chat (app gửi tối đa vài lượt gần nhất)."""
+    question: str
+    answer: str
+    lessons_read: list[str] = Field(default_factory=list)
+
+
+class TopiChatRequest(BaseModel):
+    student_id: str
+    grade: Optional[int] = None
+    question: str = Field(min_length=1, max_length=1000)
+    lessons: list[TopiChatLesson] = Field(min_length=1)
+    focus_lesson_id: Optional[str] = None
+    corrections: list[TopiChatCorrection] = Field(default_factory=list)
+    history: list[TopiChatTurn] = Field(default_factory=list)
+
+
+class TopiChatResponse(BaseModel):
+    answer: str
+    sentences: list[dict[str, Any]] = Field(default_factory=list)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    lessons_read: list[str] = Field(default_factory=list)
+    reading: dict[str, Any] = Field(default_factory=dict)
+    skills: list[str] = Field(default_factory=list)
+    unsure: str = ""
+    citation_check: dict[str, Any] = Field(default_factory=dict)
+    model: str
+
+
+class TopiRunV2Request(BaseModel):
+    """Topi v2 trên một buổi: trả nguyên kết quả v2 (map, chains, plan...) để backend lưu và chat dùng."""
+    lesson_id: str
+    grade: Optional[int] = None
+    transcript: Transcript

@@ -115,6 +115,15 @@ def apply(evidence: dict[str, Any], states: list[dict[str, Any]], lesson_date: s
             "outcome": outcome_of(ex.get("result", ""), had_error),
             "seg": ex.get("start_seg"), "quote": ex.get("quote", ""),
         })
+        # Kỹ năng phụ (also_nodes): chỉ những cái có khoảnh khắc riêng (checker đã kiểm), với đoạn và câu
+        # của chính nó. Ghi là "also": để theo dõi kỹ năng, KHÔNG thành lỗ hổng (plan.rank_gaps bỏ qua),
+        # vì kết quả của cả bài không cho biết bé vướng kỹ năng phụ (run 2026-12-07: 0 thật / 6).
+        for other in ex.get("also_nodes") or []:
+            o_node = other.get("node") if isinstance(other, dict) else None
+            if o_node and o_node not in by_ex_errors.get(ex.get("id", ""), set()):
+                observations.append({"node": o_node, "exercise_id": ex.get("id"),
+                                     "outcome": outcome_of(ex.get("result", ""), False),
+                                     "seg": other.get("seg"), "quote": other.get("quote", ""), "source": "also"})
     # lỗi gắn nút khác nút của bài -> thêm quan sát "wrong" cho nút đó
     for ex_id, nodes in by_ex_errors.items():
         for node in nodes:
