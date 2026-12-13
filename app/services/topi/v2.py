@@ -14,6 +14,7 @@ from . import mathcheck, skill_map
 from .checker import check_homework, quote_in_segment
 from .evidence import chunks
 from .llm import generate_json
+from .minutes import tidy
 from .report import has_ids, shorten, strip_ids
 
 VERSION = "topi-v2.0-r12e"
@@ -584,12 +585,14 @@ S4_SYSTEM = """You write, in Vietnamese, what a tutoring assistant app gives aft
 
 Output ONE JSON object:
 {"zalo": {"content": "", "homework": "", "notes": ""},
- "tips": {"did_well": {"skill", "text", "seg"}, "try_next": {"skill", "text", "seg"}, "talk_more": {"text", "seg"}},
+ "tips": {"did_well": {"skill", "text", "seg"}, "try_next": {"skill", "text", "seg"}, "talk_more": {"skill", "text", "seg"}},
  "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
-- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words.
-- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. Each tip names ONE teaching skill from TEACHING SKILLS below in "skill" (its code); pick the skill whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next.text: what to do next time, with one sample sentence the tutor can say to the pupil in quotes, then "Tốt vì " + the reason. If a tutor maths error is given, try_next addresses it first: "skill" is then "" and the text says what Topi heard YOU (bạn) say, what is right, and asks you to listen again and, if so, correct it with the pupil next lesson ("Topi nghe bạn đọc …; đúng là …. Bạn nghe lại đoạn này, nếu đúng vậy thì sửa cùng em ở buổi sau."): the transcript is by machine and can be wrong. Never write it as the pupil's error, and no "Tốt vì".
+- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks with a deadline only if one is given; if none, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well, then the focus misunderstanding in parent words. The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
+- tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. try_next.text works on the focus gap (or the first other gap): a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". talk_more.text helps the tutor grow ONE teaching skill this lesson showed little of, another than did_well's (its code in "skill"): when to use it, the question, and what the pupil gains.
+- Never write a segment number ("đoạn 14"): the app shows the time itself.
+- In tips write formulas with real superscripts and signs: a² − b², (a − b)³. No "^", no "*".
 TEACHING SKILLS (code · Vietnamese name · sign in the lesson · reason; teaching-skill-map.md, 2026-12-13):
 B1 · Để em thử trước · tutor gives a task and waits or only prompts before any hint · em tự xây bước giải nên nhớ lâu, vật lộn một chút là một phần của việc học
 B2 · Hỏi câu dẫn dắt · an open why/how/what-next question instead of telling; a yes/no question ("có … không?") does not count · câu hỏi buộc em suy luận và cho bạn thấy em đang ở đâu
@@ -617,8 +620,8 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
                 nxt = next((x for x in chain[i + 1:i + 4] if x["actor"] != "tutor"), None)
                 cands.append({"seg": m["seg"], "t": _t(segments[m["seg"]].get("start", 0)), "move": m["move"], "quote": m.get("quote", ""),
                               "pupil_next": {"move": nxt["move"], "quote": nxt.get("quote", "")} if nxt else None})
-    terr = [dict(e, t=_t(segments[e["seg"]].get("start", 0))) for c in chains.values() for e in c.get("tutor_errors") or []
-            if e.get("show", True) and e.get("sure", True)]  # an unsure one may be a transcript error: never told to the tutor
+    # The tutor's own slips are not sent to the writer: the transcript is by machine and may be wrong, and the tutor sees
+    # a slip when the formula comes back (Khanh, 2026-12-13). They stay in the result's tutor_errors.
     shown = [g for g in gaps if g["role"] not in ("watch", "check")]
     payload = {"topics": [p.get("topic") for p in problems if p.get("phase") != "off_topic"],
                "focus": next(({"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "focus"), None),
@@ -626,7 +629,6 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
                "to_check": [{"skill": g["title"], "mistake": g["mistake"]} for g in gaps if g["role"] == "check"],
                "habits": [h.get("what") for h in synth.get("habits") or []],
                "homework": [{"task": t.get("task"), "due": t.get("due")} for t in homework],
-               "tutor_errors": [{"t": e["t"], "what": e.get("what"), "right": e.get("right")} for e in terr],
                # r2 fix: candidates spread over the whole lesson (the first 120 had cut tips off after ~0:52).
                "candidate_moments": sorted(cands, key=lambda c: c["seg"])[:: max(1, len(cands) // 120 + (len(cands) % 120 > 0))]}
     out = await llm(None, model=model, feature="topi2_write", system=S4_SYSTEM, temperature=0.3,
@@ -638,10 +640,10 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     for k in ("did_well", "try_next", "talk_more"):
         v = (out.get("tips") or {}).get(k) or {}
         if isinstance(v, dict) and v.get("text") and v.get("seg") in cand_segs:
-            tips[k] = {"text": clean(v["text"]), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
+            tips[k] = {"text": tidy(clean(v["text"])), "seg": v["seg"], "quote": cand_segs[v["seg"]]["quote"],
                        "t": cand_segs[v["seg"]]["t"]}
             code = str(v.get("skill") or "").strip().upper()
-            if k != "talk_more" and code in TEACHING_SKILLS:
+            if k != "try_next" and code in TEACHING_SKILLS:
                 # Skill map (teaching-skill-map.md): the tutor sees which skill and why, not only what.
                 tips[k]["skill"] = code
                 tips[k]["text"] = f"{TEACHING_SKILLS[code]}: {tips[k]['text']}"

@@ -11,7 +11,7 @@ The code checks (_check_chain, _check_tutor_errors, verify_statuses, derive_help
 import asyncio
 from typing import Optional
 
-from . import skill_map
+from . import minutes, skill_map
 from .llm import generate_json
 from . import v2
 from .v2 import LLM
@@ -101,10 +101,13 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
     d2 += v2.derive_help(chains)
     synth, d3 = await v2.s3(llm, model, probs, chains, compact=True)
     gaps = v2.rank(synth, chains, segments, grade)
-    written, d4 = await v2.s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments)
+    shown = [g for g in gaps if g["role"] != "watch"]
+    (written, d4), (mins, d5) = await asyncio.gather(
+        v2.s4(llm, model, probs, gaps, synth, chains, lesson_map["homework_tasks"], segments),
+        minutes.write(llm, model, segments, probs, shown, lesson_map["homework_tasks"], v2._segs(segments, 0, len(segments))))
     terr = [dict(e, t=v2._t(segments[e["seg"]].get("start", 0)), problem=pid) for pid, c in chains.items() for e in c.get("tutor_errors") or []]
     return v2.apply_rulebook({"version": VERSION, "model": model, "map": lesson_map, "chains": chains, "synthesis": synth,
                               "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
                                        "check": written["check"]},
                               "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
-                              "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}, segments)
+                              "report": {"zalo": written["zalo"]}, "minutes": mins, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4 + d5}, segments)
