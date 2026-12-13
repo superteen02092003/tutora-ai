@@ -12,7 +12,7 @@ import re
 import unicodedata
 from typing import Any, Optional
 
-MAX_SECTIONS, MAX_DETAILS, MAX_STRENGTHS, MAX_COMMENTS, MAX_DECISIONS, MAX_KEY_POINTS = 8, 6, 3, 5, 6, 6
+MAX_SECTIONS, MAX_DETAILS, MAX_STRENGTHS, MAX_COMMENTS, MAX_DECISIONS, MAX_KEY_POINTS = 8, 6, 2, 5, 6, 6
 
 SYSTEM = """You write the minutes of one 1:1 maths lesson in Vietnam, in Vietnamese, for the TUTOR who taught it. You get the machine transcript (segments {i, t, sp: GS tutor | HS pupil, x}; words may be misheard), the problems worked on, the gaps another step has already checked, and the homework found.
 
@@ -28,7 +28,11 @@ Rules:
 - Call the tutor "bạn" and the pupil "em". Never "gia sư", "học sinh", "con", "bé", "thầy", "cô".
 - Only what was said. Name a topic, number or exercise only if it is in the transcript or the problem list. Misheard or unclear words: leave the point out.
 - sections: 2-6 parts in time order, each with 1-4 short details: what you two worked on, what em did, where em got stuck.
-- strengths: 1-3 things em did WELL on their own (a right step or answer, a method em proposed, a question that shows em is thinking), each resting on one pupil (HS) turn: "seg" is that turn, "quote" its exact words. Say the maths em did, not a trait. Prefer a step that matters for today's topics (choosing a method, seeing a structure, finding an own mistake) to a small sum or a read-out result. Nearly every lesson has one. Never claim em masters a skill, and never say em is good at a skill listed in "gaps"; one right step there may be named as a step. [] only if em did nothing right alone.
+- strengths: 1-2 things em did WELL on their own, each resting on one pupil (HS) turn: "seg" is that turn, "quote" its exact words. The tutor knows what em has drilled, so tell them what they would want to notice, in this order:
+  1. how em learns: asks about the step em does not understand, says why, asks again about something that does not fit (write only what em asked about, "em hỏi lại về dấu", never that you said it wrong), finds an own mistake, tries another way;
+  2. a step em found alone in a problem that was new or hard today.
+  NOT a strength: recalling or applying a formula em has practised many times, a step right after the tutor's reminder or hint, a small sum, a read-out result. (The tutor of a lesson, 2026-12-13: such points are "not needed, I had em do it again and again and reminded em"; what em does well is "asking me about what em does not understand".)
+  Say what em did at that moment, not a trait, and never say em is good at a skill listed in "gaps". Nearly every lesson has one; [] if em did nothing on their own.
 - tutorComments: 0-5 reminders or advice you (GS) gave em about how to work ("kiểm tra lại dấu"), each with the GS turn it rests on. Not explanations of the maths.
 - decisions: 0-6 things the two of you settled: homework, the next lesson's time or content, a test date. Each with its turn. The homework given belongs here. [] if none.
 - keyPoints: 2-5 pieces of knowledge from the lesson worth remembering.

@@ -79,3 +79,7 @@ def test_each_gap_brings_the_tutors_turns_near_it():
     asyncio.run(v2.s4(llm, "m", [], gaps, {}, chains, [], SEGS))
     sent = json.loads(seen["prompt"])
     assert sent["focus"]["tutor_segs"] == [0] and sent["other_gaps"][0]["tutor_segs"] == [3]
+
+
+def test_terminal_codes_never_reach_the_app():
+    assert v2.clean("Khi tính \x1b[?m-2 + 3\x1b[0m, em nhầm") == "Khi tính -2 + 3, em nhầm"
