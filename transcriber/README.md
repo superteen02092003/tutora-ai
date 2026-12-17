@@ -24,6 +24,26 @@ each file), and turn times count from the start of the first file. So no file in
 file's bytes, not playable alone; they are appended in the order given, on disk, before the file is decoded. A missing
 chunk cannot be seen here, so the backend checks the count before it sends the job.
 
+**The tutor's voice sample** (`voice_sample_url`): a clip of the tutor alone, 30 to 60 s. The voice of the lesson most like
+it is the tutor. In a `by_part` job it is fetched after the last part, at most 5 MB, and a sample that cannot be used never
+fails the lesson: the tutor is then who talks most (`naming: most_talk`, `unsure: true`) and the flag `K12 voice sample not
+used` says why:
+
+- it could not be fetched (the tutor may have deleted it; asked twice when the network or the storage is at fault);
+- it cannot be read, has under 10 s of speech, or is over 150 s long;
+- no voice of the lesson is at least 0.5 like it, or both are within 0.1 of each other. `K10 who is the tutor` is then set
+  too. Measured 2026-12-17, 3 tutors' samples against 6 lessons: the own sample is 0.76-0.94 like the tutor and 0.28-0.45
+  like the other voice; 8 of the 12 pairs with another tutor's sample are refused, the other 4 are two tutors who sound
+  alike. Through the real models, the lesson whose roles were swapped came out right with 20 s and with 40 s of its tutor.
+
+A clip of the wrong person is caught this way only when that person is unlike both voices. One who sounds like the pupil
+passes and swaps the roles (7 such pairs found, with the pupils of other lessons as samples). So when the voice the sample
+names talks less than the other by more than 1.5 times, the sample is still followed (`naming: voice_sample`), but `unsure`
+is true and `K10` is set. That marks all 7, and none of the 6 lessons with their own tutor's sample. `K10` and `unsure` are
+also set with a sample when only one voice was found.
+
+Without `by_part` a sample that cannot be fetched or read fails the job, as before.
+
 **Part by part** (`by_part: true`, decision 2026-11-28). Each 5-minute part is transcribed by itself, and `link.py`
 finds which voice of one part is which person in the next. Memory does not grow with the lesson.
 
@@ -51,7 +71,7 @@ The backend polls. A session not touched for `SESSION_TTL_H` hours (6) is droppe
 ## What it keeps
 
 Nothing on disk past a job: the audio and work files live in one job folder, deleted when the job ends (and the
-whole work folder is cleared at start). The presigned links are dropped once fetched. Names are removed by the
+whole work folder is cleared at start). The voice sample and its print are in that folder too, and are never sent out. The presigned links are dropped once fetched. Names are removed by the
 backend, as today; this service sees audio and raw words only.
 
 ## Settings

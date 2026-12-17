@@ -221,32 +221,52 @@ def _run_part(audio: Path, work: Path, speakers: int, known: dict[str, float]) -
     return {**part, "sec": round(time.monotonic() - t0, 1)}
 
 
+SAMPLE_SPEECH_S = 10  # a clip of the tutor with less speech than this is not used
+SAMPLE_MAX_S = 150  # nor a longer one (the backend takes 120 s): its print is made in one go, and an hour takes 6.8 GB
+
+
 def sample_print(sample: Path, work: Path) -> list[float]:
-    """The voice print of a clip of the tutor alone."""
+    """The voice print of a clip of the tutor alone. A clip that is not audio, too short, too long or silent is a
+    ChainError."""
     wav, labels, out = work / "sample.wav", work / "sample.json", work / "sample-voice.json"
-    _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(sample), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-          str(wav)], work / "sample.log")
+    _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(sample), "-t", str(SAMPLE_MAX_S + 1), "-ac", "1", "-ar", "16000",
+          "-c:a", "pcm_s16le", str(wav)], work / "sample.log")  # -t: a long file is never written out whole
     with wave.open(str(wav)) as w:
-        dur = w.getnframes() / w.getframerate()
+        dur = heard = w.getnframes() / w.getframerate()
+    if dur > SAMPLE_MAX_S:
+        raise ChainError(f"the voice sample is longer than {SAMPLE_MAX_S} s")
+    if VAD.exists() and dur >= SAMPLE_SPEECH_S:
+        speech = work / "sample-speech.json"
+        _run([PY, str(CHAIN / "part_audio.py"), "speech", str(VAD), str(wav), str(speech)], work / "sample.log")
+        heard = sum(e - s for s, e in json.loads(speech.read_text(encoding="utf-8"))["speech"])
+    if heard < SAMPLE_SPEECH_S:
+        raise ChainError(f"the voice sample has {heard:.0f} s of speech")
     labels.write_text(json.dumps({"speakers": [{"start": 0.0, "end": dur, "speaker": "tutor"}]}), encoding="utf-8")
     _run([PY, str(CHAIN / "part_audio.py"), "voices", str(EMB), str(wav), str(labels), str(out)], work / "sample.log")
-    voices = json.loads(out.read_text(encoding="utf-8"))
-    if "tutor" not in voices:
-        raise ChainError("the voice sample is too short")
-    return voices["tutor"]
+    return json.loads(out.read_text(encoding="utf-8"))["tutor"]
 
 
 def _mmss(s: float) -> str:
     return f"{int(s // 60):02d}:{int(s % 60):02d}"
 
 
-def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
-    """The parts of one lesson, in order, as one transcript: the same answer as `run`."""
+def finish(parts: list[dict], work: Path, sample: Path | None = None, sample_lost: str | None = None) -> dict:
+    """The parts of one lesson, in order, as one transcript: the same answer as `run`. `sample_lost`: there was a voice
+    sample, and why it could not be had. A sample that cannot be used never fails the lesson: the tutor is then who
+    talks most, and the flag K12 says so. One that names the voice that talks much less is followed, but `unsure`, with the
+    flag K10: it may be somebody else's."""
     work.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     if not any(p["turns"] for p in parts):
         raise ChainError("diarisation found no speech")
-    who, secs, close = link.name(parts, sample_print(sample, work) if sample is not None else None)
+    tutor_print = None
+    if sample is not None:
+        try:
+            tutor_print = sample_print(sample, work)
+        except Exception:  # noqa: BLE001 - whatever is wrong with the clip, the lesson goes on
+            sample_lost = f"it cannot be read, has under {SAMPLE_SPEECH_S} s of speech, or is over {SAMPLE_MAX_S} s long"
+    who, secs, close, doubt = link.name(parts, tutor_print)
+    sample_lost = sample_lost or doubt
     turns, speech, lost, at = [], [], [], 0.0
     for i, p in enumerate(parts):
         turns += [{**t, "id": len(turns) + n + 1, "start": round(t["start"] + at, 2), "end": round(t["end"] + at, 2),
@@ -265,20 +285,24 @@ def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
             qc = json.loads(out.read_text(encoding="utf-8"))
         except ChainError as e:  # a failed check does not lose the transcript
             qc = {"verdict": "unchecked", "error": str(e)[:300]}
-    if close and qc is not None and "flags" in qc:
-        qc["flags"].append({"check": "K10 who is the tutor", "level": "warn", "where": [],
-                            "value": f"the two voices talk {secs[0] / 60:.0f} and {secs[1] / 60:.0f} minutes"
-                            if secs[1] else "only one voice was told apart"})
-        qc["verdict"] = "warn" if qc["verdict"] == "clean" else qc["verdict"]
-    if lost:  # said even when the other checks could not run
+    flags = []
+    if close:
+        flags.append({"check": "K10 who is the tutor", "level": "warn", "where": [],
+                      "value": f"the two voices talk {secs[0] / 60:.0f} and {secs[1] / 60:.0f} minutes"
+                      if secs[1] else "only one voice was told apart"})
+    if lost:
+        flags.append({"check": "K11 part not transcribed", "level": "warn", "where": lost,
+                      "value": f"{len(lost)} of {len(parts)} parts could not be read"})
+    if sample_lost:
+        flags.append({"check": "K12 voice sample not used", "level": "warn", "where": [], "value": sample_lost})
+    if flags:  # said even when the other checks could not run
         qc = qc or {"verdict": "unchecked"}
-        qc.setdefault("flags", []).append({"check": "K11 part not transcribed", "level": "warn", "where": lost,
-                                           "value": f"{len(lost)} of {len(parts)} parts could not be read"})
+        qc.setdefault("flags", []).extend(flags)
         qc["verdict"] = "warn" if qc["verdict"] == "clean" else qc["verdict"]
-    naming = "voice_sample" if sample is not None else "most_talk"
+    by_sample = tutor_print is not None and doubt is None
     return {"turns": [{"start": t["start"], "end": t["end"], "speaker": t["spk"], "text": t.get("text", ""),
                        "unclear": bool(t.get("unclear"))} for t in turns],
-            "naming": naming, "unsure": sample is None, "qc": qc,
+            "naming": "voice_sample" if by_sample else "most_talk", "unsure": close or not by_sample, "qc": qc,
             "timing_s": {"parts": round(sum(p["sec"] for p in parts)), "finish": round(time.monotonic() - t0)}}
 
 

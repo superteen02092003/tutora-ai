@@ -1,6 +1,7 @@
 """Transcriber service (build plan P1): the backend posts a lesson, polls, takes the turns.
 
     POST /jobs        {lesson_id, audio_url | audio_urls, voice_sample_url?, speakers?}  -> {job_id, status, position}
+                      (by_part, session, part_keys: below)
     GET  /jobs/{id}   -> {status: queued|running|done|failed, turns?, naming, unsure, qc, timing_s, error?}
     PUT  /sessions/{id}/parts   {parts: [{key, audio_url}]}  -> {parts: {key: queued|running|done|failed}}
     DELETE /sessions/{id}
@@ -13,6 +14,12 @@ in the lesson's session as it arrives, and it is transcribed at once. At the end
 (link.py finds who is who across parts). So the answer is ready shortly after the last part, and memory does not grow
 with the lesson. `by_part: true` without keys is for imported audio: it is joined, cut in 5-minute parts here, and goes
 the same way. Without `by_part` the whole lesson is one piece, as before.
+
+`voice_sample_url` is a clip of the tutor alone: the voice most like it is the tutor. In a `by_part` job a sample that is
+gone, unreadable or like nobody in the lesson does not fail the job; the tutor is then who talks most, and the QC flag
+`K12 voice sample not used` says so. `unsure` can be true with `naming: voice_sample` too, with the flag K10: the voice like
+the sample talks much less than the other, or is the only one. The clip and its print are deleted with the job; neither
+is ever sent out.
 
 `audio_urls` is one lesson recorded in several files, in order: they are joined here into one audio before anything
 else, so the speakers are told apart and named once over the whole lesson, and turn times count from its start. An item
@@ -55,6 +62,7 @@ TTL = float(os.environ.get("RESULT_TTL_H", "24")) * 3600
 SESSION_TTL = float(os.environ.get("SESSION_TTL_H", "6")) * 3600
 WORK = Path(os.environ.get("WORK_DIR", tempfile.gettempdir())) / "transcriber-jobs"
 MAX_BYTES = int(os.environ.get("MAX_AUDIO_MB", "400")) * 1024 * 1024  # a whole lesson, all its files together
+MAX_SAMPLE_BYTES = 5 * 1024 * 1024  # a minute of the tutor is about 0.5 MB
 MAX_LINKS = 500  # over all files and chunks; the app closes a file every 5 minutes
 
 FIRST, LATER = 0, 1  # in the waiting line: what a finished lesson waits for; a part of a lesson still running
@@ -189,6 +197,25 @@ async def fetch_lesson(req: dict, d: Path) -> Path:
     return await asyncio.to_thread(runner.join, files, d / "joined")
 
 
+async def fetch_sample(url: str, dest: Path) -> str | None:
+    """The tutor's voice sample in `dest`; or why it could not be had, which never fails a lesson: the tutor may have
+    deleted it since the job was sent. Asked twice when it is the network's or the storage's fault."""
+    for last in (False, True):
+        dest.unlink(missing_ok=True)
+        try:
+            await fetch(url, dest, MAX_SAMPLE_BYTES)
+            return None
+        except Exception as e:  # noqa: BLE001
+            log.warning("transcriber voice sample not fetched: %s", type(e).__name__)
+            gone = isinstance(e, ValueError) or (
+                isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500)
+            if gone or last:
+                break
+            await asyncio.sleep(RETRY_WAIT_S)
+    dest.unlink(missing_ok=True)
+    return "it could not be fetched"
+
+
 def scrub(e: Exception) -> str:
     """A presigned link carries a signature: never echo its query string back."""
     msg = re.sub(r"(https?://[^\s?'\"]+)\?[^\s'\"]*", r"\1?…", str(e))
@@ -300,12 +327,13 @@ async def work_by_part(jid: str) -> None:
             files = (await result_of(ready))["files"]
             parts = await all_parts(j, [lambda f=f: part_of_file(f) for f in files], [None] * len(files))
 
+        sample, sample_lost = None, None
+        if req.get("voice_sample_url"):  # only now, so a sample deleted during the lesson is not used
+            sample = d / "sample"
+            sample_lost = await fetch_sample(req["voice_sample_url"], sample)
+
         async def put_together(w: Path) -> dict:
-            sample = None
-            if req.get("voice_sample_url"):
-                sample = w / "sample"
-                await fetch(req["voice_sample_url"], sample, MAX_BYTES)
-            return await asyncio.to_thread(runner.finish, parts, w / "out", sample)
+            return await asyncio.to_thread(runner.finish, parts, w / "out", None if sample_lost else sample, sample_lost)
         last = need(j, Task(put_together))
         last.put(FIRST, line_at)
         res = dict(await result_of(last))

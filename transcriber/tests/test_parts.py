@@ -8,6 +8,7 @@ import time
 import types
 import wave
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from test_service import H, URLS, client, wait  # noqa: F401 (client is a fixture)
@@ -41,7 +42,7 @@ def part(seed, **secs):
 
 
 def roles(parts, **kw):
-    who, secs, close = link.name(parts, **kw)
+    who, secs, close, _ = link.name(parts, **kw)
     return [{p["turns"][n]["text"]: who[(i, t["spk"])] for n, t in enumerate(p["turns"])} for i, p in enumerate(parts)], close
 
 
@@ -57,7 +58,7 @@ def test_a_part_where_the_pupil_talks_most_and_one_with_one_voice():
     alone = part(91, _0="T:100", _1="T:80")  # the splitter was told to find two
     alone["voices"]["1"] = voice("T", seed=92)
     parts.append(alone)
-    who, _, _ = link.name(parts)
+    who = link.name(parts)[0]
     assert who[(6, "0")] == "HS" and who[(6, "1")] == "GS" and who[(7, "0")] == who[(7, "1")] == "GS"
 
 
@@ -75,6 +76,14 @@ def test_two_voices_that_talk_alike_are_a_close_call_and_a_sample_settles_it():
     assert not close and who[0] == {"P": "HS", "T": "GS"}
 
 
+def test_a_sample_that_names_the_voice_that_talks_much_less_is_a_close_call():
+    """A clip of somebody who sounds like the pupil passes `doubt`; a real tutor who talks that little is marked too."""
+    for pupil, flagged in ((127, False), (149, False), (151, True), (900, True)):
+        parts = [part(i, _0=f"P:{pupil}", _1="T:100") for i in range(5)]
+        who, secs, close, why = link.name(parts, sample=voice("T", seed=77))
+        assert who[(0, "1")] == "GS" and secs == [500, 5 * pupil] and why is None and close is flagged
+
+
 def test_one_part_and_one_voice():
     assert link.name([part(0, _0="T:100")])[0] == {(0, "0"): "GS"}
 
@@ -83,17 +92,38 @@ def test_three_labels_in_one_part_still_give_two_people():
     """Under about 30 s of speech 3D-Speaker ignores "two speakers"."""
     one = part(0, _0="T:150", _1="P:60", _2="T:8")
     one["voices"]["2"] = voice("T", seed=5)
-    who, _, close = link.name([one])
+    who, _, close, _ = link.name([one])
     assert who == {(0, "0"): "GS", (0, "1"): "HS", (0, "2"): "GS"} and not close
 
 
 def test_one_voice_in_every_part_is_split_only_when_unlike_and_is_a_close_call():
     two = [part(i, _0="T:60") for i in range(6)] + [part(9, _0="P:40")]
-    who, secs, close = link.name(two)
+    who, secs, close, _ = link.name(two)
     assert [who[(i, "0")] for i in range(7)] == ["GS"] * 6 + ["HS"] and secs == [360, 40] and close
-    who, secs, close = link.name([part(i, _0="T:60") for i in range(6)])
+    who, secs, close, _ = link.name([part(i, _0="T:60") for i in range(6)])
     assert set(who.values()) == {"GS"} and secs == [360, 0] and close  # nobody else was heard: said, not hidden
     assert link.name(two, sample=voice("P", seed=77))[0][(6, "0")] == "GS"
+
+
+@pytest.mark.parametrize(("near", "trusted"), [
+    ([0.76, 0.40], True), ([0.45, 0.84], True), ([0.50, 0.39], True), ([0.51], True), ([0.75, 0.64], True),
+    ([0.49, 0.28], False), ([0.31, 0.36], False), ([0.49], False), ([0.75, 0.66], False), ([], False),
+    ([math.nan, math.nan], False),
+])
+def test_when_a_sample_says_who_the_tutor_is(near, trusted):
+    """The measured numbers of the docstring of link.py, and the limits themselves."""
+    assert (link.doubt(near) is None) is trusted
+
+
+def test_a_sample_of_nobody_in_the_lesson_is_not_trusted():
+    parts = [part(i, _0="T:150", _1="P:40") for i in range(6)]
+    who, secs, close, why = link.name(parts, sample=voice("somebody else"))
+    assert who[(0, "0")] == "GS" and secs == [900, 240] and close and why == "no voice of the lesson is like it"
+    middle = link._unit([a + b for a, b in zip(voice("T", seed=0), voice("P", seed=0))])
+    assert link.name(parts, sample=middle)[2:] == (True, "both voices are about equally like it")
+    for p in parts:
+        p["voices"] = {}  # only short turns
+    assert link.name(parts, sample=voice("T"))[3] is not None
 
 
 # ── the parts put together ──
@@ -188,6 +218,89 @@ def test_finish_shifts_times_and_warns_on_a_close_call(tmp_path, monkeypatch):
         runner.finish([silent, silent], tmp_path / "w2")
 
 
+@pytest.fixture
+def told(tmp_path, monkeypatch):
+    """`finish` with the checks answering clean, and the clip's speech and print as the test sets them."""
+    vad = tmp_path / "vad.onnx"
+    vad.write_bytes(b"x")
+    monkeypatch.setattr(runner, "VAD", vad)
+    clip = types.SimpleNamespace(seconds=40, speech=35.0, voice=voice("T", seed=77), error=None)
+
+    def fake_run(cmd, log, **env):
+        if cmd[0] == "ffmpeg":
+            if clip.error:
+                raise runner.ChainError(clip.error)
+            with wave.open(cmd[-1], "wb") as w:
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000), w.writeframes(bytes(32000 * clip.seconds))
+        elif "qc_transcript.py" in cmd[1]:
+            open(cmd[4], "w", encoding="utf-8").write('{"verdict": "clean", "flags": []}')
+        elif cmd[2] == "speech":
+            open(cmd[-1], "w").write(runner.json.dumps({"audio_s": clip.seconds, "speech": [[1.0, 1.0 + clip.speech]]}))
+        else:
+            assert cmd[2] == "voices"
+            open(cmd[-1], "w").write(runner.json.dumps({"tutor": clip.voice}))
+
+    monkeypatch.setattr(runner, "_run", fake_run)
+    # the pupil talks most: without a usable sample the roles are swapped
+    clip.parts = [part(i, _0="P:150", _1="T:60") for i in range(4)]
+    clip.finish = lambda **kw: runner.finish(clip.parts, tmp_path / "w", **kw)
+    clip.file = tmp_path / "clip"
+    return clip
+
+
+def test_the_sample_names_the_tutor(told):
+    told.parts = [part(i, _0="P:120", _1="T:100") for i in range(4)]
+    res = told.finish(sample=told.file)
+    assert [t["speaker"] for t in res["turns"][:2]] == ["HS", "GS"]
+    assert res["naming"] == "voice_sample" and res["unsure"] is False and res["qc"] == {"verdict": "clean", "flags": []}
+
+
+def test_a_sample_that_goes_against_the_talking_time_is_followed_but_unsure(told):
+    res = told.finish(sample=told.file)
+    assert [t["speaker"] for t in res["turns"][:2]] == ["HS", "GS"] and res["naming"] == "voice_sample"
+    assert res["unsure"] is True and res["qc"]["verdict"] == "warn"
+    assert [f["check"] for f in res["qc"]["flags"]] == ["K10 who is the tutor"]
+
+
+def test_a_long_clip_is_never_decoded_whole(told, tmp_path, monkeypatch):
+    """The print of an hour takes 6.8 GB; the length the app says is not proof."""
+    seen, run = [], runner._run
+    monkeypatch.setattr(runner, "_run", lambda cmd, log, **env: (seen.append(cmd), run(cmd, log, **env)))
+    told.seconds, told.speech = runner.SAMPLE_MAX_S + 1, 100.0
+    with pytest.raises(runner.ChainError, match="longer than 150 s"):
+        runner.sample_print(told.file, tmp_path)
+    assert len(seen) == 1 and seen[0][seen[0].index("-t") + 1] == str(runner.SAMPLE_MAX_S + 1)  # no model was started
+    told.seconds = runner.SAMPLE_MAX_S
+    assert runner.sample_print(told.file, tmp_path) == told.voice
+
+
+@pytest.mark.parametrize(("change", "says"), [
+    ({"error": "ffmpeg exited 1"}, "cannot be read"), ({"seconds": 4}, "under 10 s"), ({"speech": 2.0}, "under 10 s"),
+    ({"seconds": 151}, "over 150 s"),
+])
+def test_a_sample_that_cannot_be_used_does_not_fail_the_lesson(told, change, says):
+    vars(told).update(change)
+    res = told.finish(sample=told.file)
+    assert res["naming"] == "most_talk" and res["unsure"] is True and res["turns"][0]["speaker"] == "GS"
+    assert res["qc"]["verdict"] == "warn"
+    assert [(f["check"], f["level"], says in f["value"]) for f in res["qc"]["flags"]] == [
+        ("K12 voice sample not used", "warn", True)]
+
+
+def test_a_sample_like_neither_voice_is_not_used_and_the_tutor_is_a_close_call(told):
+    told.voice = voice("somebody else")
+    res = told.finish(sample=told.file)
+    assert res["naming"] == "most_talk" and res["unsure"] is True and res["qc"]["verdict"] == "warn"
+    assert [f["check"][:3] for f in res["qc"]["flags"]] == ["K10", "K12"]
+
+
+def test_a_sample_that_could_not_be_fetched_is_said_also_without_the_other_checks(told, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "VAD", tmp_path / "none")
+    res = told.finish(sample_lost="it could not be fetched")
+    assert res["naming"] == "most_talk" and res["qc"] == {"verdict": "unchecked", "flags": [
+        {"check": "K12 voice sample not used", "level": "warn", "where": [], "value": "it could not be fetched"}]}
+
+
 def test_cut_goes_to_the_quiet_moment_and_loses_nothing(tmp_path, monkeypatch):
     rate = 16000
     monkeypatch.setattr(runner, "PART_S", 60)
@@ -216,8 +329,13 @@ def chain(client, monkeypatch):  # noqa: F811
     """run_part and finish replaced; `made` lists the links worked on, in order."""
     c = client
     c.made, c.fail, c.hold, c.unreadable = [], {}, False, set()
+    c.fetched, c.sample_errors = [], []
 
     async def fetch(url, dest, limit):
+        c.fetched.append((url, limit))
+        if "voice" in url and c.sample_errors:
+            dest.write_text("half")
+            raise c.sample_errors.pop(0)
         dest.write_text(url.split("?")[0].rsplit("/", 1)[1])
 
     def run_part(audio, work, speakers=2):
@@ -232,8 +350,9 @@ def chain(client, monkeypatch):  # noqa: F811
             raise runner.ChainError("bad part")
         return {"audio_s": 300.0, "speech": [], "turns": [n], "voices": {}, "sec": 1.0}
 
-    def finish(parts, work, sample=None):
+    def finish(parts, work, sample=None, sample_lost=None):
         c.parts = parts
+        c.sample = (sample and sample.read_text(), sample_lost)
         return {"turns": [p["turns"][0] for p in parts if p["turns"]], "naming": "most_talk", "unsure": True, "qc": None,
                 "timing_s": {"parts": len(parts), "finish": 0}}
 
@@ -491,3 +610,29 @@ def test_by_part_knows_two_speakers_only(chain):
     body = {"lesson_id": "L1", "audio_url": URLS[0], "speakers": 3}
     assert chain.post("/jobs", json={**body, "by_part": True}, headers=H).status_code == 422
     assert chain.post("/jobs", json=body, headers=H).status_code == 202
+
+
+# ── the tutor's voice sample ──
+
+
+def answer(status):
+    return httpx.HTTPStatusError("x", request=httpx.Request("GET", "https://x/v"), response=httpx.Response(status))
+
+
+@pytest.mark.parametrize(("errors", "asked", "sample"), [
+    ([], 1, ("voice", None)),
+    ([answer(404)], 1, (None, "it could not be fetched")),  # the tutor deleted it: not asked again
+    ([ValueError("over 5 MB")], 1, (None, "it could not be fetched")),
+    ([answer(503)], 2, ("voice", None)),
+    ([httpx.ConnectError("x"), httpx.ConnectError("x")], 2, (None, "it could not be fetched")),
+])
+def test_a_by_part_job_goes_on_without_a_sample_it_cannot_have(chain, errors, asked, sample):
+    chain.sample_errors = errors
+    body = {"lesson_id": "L1", "by_part": True, "session": SID, "part_keys": ["a:1"],
+            "audio_urls": ["https://example.test/a"], "voice_sample_url": "https://example.test/voice?X-Amz-Signature=sv"}
+    jid = chain.post("/jobs", json=body, headers=H).json()["job_id"]
+    assert wait(chain, jid)["status"] == "done" and chain.sample == sample
+    of_sample = [f for f in chain.fetched if "voice" in f[0]]
+    assert of_sample == [(body["voice_sample_url"], service.MAX_SAMPLE_BYTES)] * asked
+    assert chain.fetched[-1] == of_sample[-1]  # after the parts: one deleted during the lesson is not used
+    assert "Signature" not in str(service.jobs[jid]) and not list(service.WORK.iterdir())

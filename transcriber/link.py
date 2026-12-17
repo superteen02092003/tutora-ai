@@ -12,6 +12,18 @@ for 91-99% of the speaking time, with or without a voice sample once the tutor's
 group that talks most is the tutor; that was wrong in 1 of the 6, for the whole-lesson run as well (L02: 37 and 30
 minutes), so two voices that talk about equally long are reported as a close call.
 
+With a sample the tutor is the group it is most like, but only when that likeness means something (`doubt`). Measured
+2026-12-17, each of the 3 tutors' samples against all 6 lessons: the tutor's own sample is 0.76-0.94 like the tutor and
+0.28-0.45 like the other voice (the two at least 0.35 apart; over any 3 parts of a lesson at least 0.60, and 0.16
+apart). Of the 12 pairs with another tutor's sample 8 are refused (under 0.42 for both voices). The other 4 are two
+tutors whose voices are alike (0.69 between their samples, up to 0.85 in a lesson): those are taken, and name the right
+person. So the check catches noise and a person unlike both voices, not one who sounds like the tutor.
+
+Nor does it catch a clip of somebody who sounds like the pupil: with the voices of the other lessons' pupils as samples, 7
+pairs passed (0.51-0.92 like the pupil) and swapped roles the guess had right. In all 7 the voice so named talked 1/3 to
+1/15 as long as the other. The tutors' own samples never named a voice that talks less than 1/1.27 of the other (L02). So
+a sample that goes against the talking time by more than CLOSE_CALL is followed, and is a close call.
+
 No numpy: a lesson has a few dozen prints, and the tests run without the models' packages.
 """
 from __future__ import annotations
@@ -24,7 +36,10 @@ SPLIT_BELOW = 0.6  # no part with two prints: two people only when the least ali
 # Measured 2026-12-17 on the 6 lessons, prints of 20 s or more from different parts: one person 0.60-0.98 (5th
 # percentile 0.69-0.83), two people 0.22-0.66, and up to 0.90 in L02, whose two voices are alike.
 LONG_S = 20  # a print of less talk is too rough for that
-CLOSE_CALL = 1.5  # the tutor is sure only when the first voice talks this many times as long as the second
+SAMPLE_LIKE = 0.5  # a voice less like the sample than this is not the tutor's
+SAMPLE_APART = 0.1  # both voices nearly equally like the sample: it does not tell them apart
+CLOSE_CALL = 1.5  # without a sample the tutor is sure only when the first voice talks this many times as long as the
+# second; with one, only when the other voice does not talk more than this many times as long as the tutor
 
 
 def _dot(a: list[float], b: list[float]) -> float:
@@ -88,18 +103,30 @@ def group(parts: list[dict]) -> tuple[dict[tuple[int, str], int], list[list[floa
     return out, cents, guess
 
 
-def name(parts: list[dict], sample: list[float] | None = None) -> tuple[dict[tuple[int, str], str], list[float], bool]:
-    """GS (tutor) or HS (pupil) for every label; the seconds the tutor and the other talk; whether it is a close call."""
+def doubt(near: list[float]) -> str | None:
+    """Why a sample this like the voices of the lesson does not say who the tutor is; None when it does. One voice: only
+    one was told apart, or has a print."""
+    if not near or not max(near) >= SAMPLE_LIKE:
+        return "no voice of the lesson is like it"
+    if len(near) > 1 and abs(near[0] - near[1]) < SAMPLE_APART:
+        return "both voices are about equally like it"
+    return None
+
+
+def name(parts: list[dict], sample: list[float] | None = None
+         ) -> tuple[dict[tuple[int, str], str], list[float], bool, str | None]:
+    """GS (tutor) or HS (pupil) for every label; the seconds the tutor and the other talk; whether it is a close call;
+    why the sample was not trusted (the tutor is then who talks most, and it is a close call)."""
     who, cents, guess = group(parts)
     secs = [0.0, 0.0]
     for (i, label), g in who.items():
         secs[g] += talk(parts[i]["turns"], label)
-    if sample is not None:
-        s = _unit(sample)
-        near = [_dot(s, c) if c is not None else -1.0 for c in cents]
-        tutor = 0 if near[0] >= near[1] else 1
-        close = guess and not secs[1 - tutor]
+    near = [_dot(_unit(sample), c) for c in cents if c is not None] if sample is not None else []
+    why = doubt(near) if sample is not None else None
+    if near and why is None:
+        tutor = near.index(max(near))
+        close = guess and not secs[1 - tutor] or secs[1 - tutor] > CLOSE_CALL * secs[tutor]
     else:
         tutor = 0 if secs[0] >= secs[1] else 1
-        close = guess or secs[tutor] < CLOSE_CALL * secs[1 - tutor]
-    return {k: "GS" if g == tutor else "HS" for k, g in who.items()}, [secs[tutor], secs[1 - tutor]], close
+        close = guess or why is not None or secs[tutor] < CLOSE_CALL * secs[1 - tutor]
+    return {k: "GS" if g == tutor else "HS" for k, g in who.items()}, [secs[tutor], secs[1 - tutor]], close, why
