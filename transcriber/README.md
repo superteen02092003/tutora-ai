@@ -24,6 +24,19 @@ each file), and turn times count from the start of the first file. So no file in
 file's bytes, not playable alone; they are appended in the order given, on disk, before the file is decoded. A missing
 chunk cannot be seen here, so the backend checks the count before it sends the job.
 
+**Part by part** (`by_part: true`, decision 2026-11-28). Each 5-minute part is transcribed by itself, and `link.py`
+finds which voice of one part is which person in the next. Memory does not grow with the lesson.
+
+- *While recording:* `PUT /sessions/{id}/parts {parts: [{key, audio_url}]}` with every part uploaded so far (202, the
+  state of each; known ones are left alone). `id` is 16-64 hex characters of the backend's choosing. At the end
+  `POST /jobs {…, by_part: true, session, part_keys}`, one key per file: what the session has is used, the rest is made
+  from the links, so a restart costs time and never a lesson. `DELETE /sessions/{id}` forgets a discarded recording.
+- *Imported audio:* `by_part: true` without keys; it is joined and cut here, at quiet moments.
+- The line is ordered: what a finished lesson waits for comes before parts of lessons still running.
+- Measured 2026-12-17 on 6 lessons of 3 tutors against the whole-lesson run: the same role for 91-99% of the speaking
+  time. Without a voice sample the tutor is who talks most; when the two talk about equally long (under 1.5 times), the
+  answer carries the flag `K10 who is the tutor` (in 1 of the 6 the guess was wrong, in the whole-lesson run as well).
+
 The backend polls. Results stay in memory for `RESULT_TTL_H` hours (24), then are dropped.
 
 ## What it keeps
@@ -34,7 +47,7 @@ backend, as today; this service sees audio and raw words only.
 
 ## Settings
 
-`TRANSCRIBER_TOKEN` (required), `WORKERS` (1), `THREADS` (4), `RESULT_TTL_H` (24), `MAX_AUDIO_MB` (400, all of
+`TRANSCRIBER_TOKEN` (required), `WORKERS` (1), `THREADS` (4), `RESULT_TTL_H` (24), `SESSION_TTL_H` (6), `MAX_AUDIO_MB` (400, all of
 a lesson's files and chunks together),
 `ASR_HOME` (`/models`). In `docker-compose.yml`: 3 CPUs, `THREADS=3`, 6 GB cap, so the app backend can share
 the server. One worker because a 1 h 41 min lesson peaks at 3.9 GB RAM and takes 283 s on

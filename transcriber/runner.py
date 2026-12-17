@@ -14,7 +14,10 @@ import os
 import subprocess
 import threading
 import time
+import wave
 from pathlib import Path
+
+import link
 
 HOME = Path(os.environ.get("ASR_HOME", "/models"))  # src/3D-Speaker, gipformer, models/sherpa, silero_vad.onnx
 CHAIN = Path(__file__).parent / "chain"
@@ -127,6 +130,123 @@ def join(files: list[Path], work: Path) -> Path:
     for w in wavs:
         w.unlink()
     return out
+
+
+PART_S = 300  # the app closes a file every 5 minutes
+CUT_SEARCH_S = 10  # a cut made here goes to the quietest moment this close before it
+
+
+def cut(wav: Path, work: Path) -> list[Path]:
+    """A long 16 kHz mono WAV in parts of about 5 minutes, each cut in the quietest 0.2 s of its last 10 seconds, so a
+    word is seldom cut in two. Reads a part at a time."""
+    work.mkdir(parents=True, exist_ok=True)
+    out: list[Path] = []
+    with wave.open(str(wav)) as w:
+        rate, left, carry = w.getframerate(), w.getnframes(), b""
+        while left or carry:
+            want = PART_S * rate - len(carry) // 2
+            data = carry + w.readframes(min(want, left))
+            left -= min(want, left)
+            carry = b""
+            if left > 30 * rate:  # a tail of half a minute stays with the part before it
+                step = rate // 5
+                pcm = memoryview(data).cast("h")
+                first = len(pcm) - CUT_SEARCH_S * rate
+                at = min(range(first, len(pcm) - step + 1, step), key=lambda i: sum(map(abs, pcm[i:i + step]))) + step // 2
+                data, carry = data[:2 * at], data[2 * at:]
+            elif left:
+                data += w.readframes(left)
+                left = 0
+            p = work / f"part-{len(out):04d}.wav"
+            with wave.open(str(p), "wb") as o:
+                o.setnchannels(1)
+                o.setsampwidth(2)
+                o.setframerate(rate)
+                o.writeframes(data)
+            out.append(p)
+    return out
+
+
+def run_part(audio: Path, work: Path, speakers: int = 2) -> dict:
+    """One 5-minute part by itself: its turns under labels that mean nothing outside it, the print of each label, and
+    where there is speech. `finish` puts the parts of a lesson together."""
+    work.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    wav = work / "part.wav"
+    _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+          str(wav)], work / "decode.log")
+    with wave.open(str(wav)) as w:
+        audio_s = w.getnframes() / w.getframerate()
+    part: dict = {"audio_s": round(audio_s, 2), "speech": None, "turns": [], "voices": {}}
+    if VAD.exists():
+        out = work / "speech.json"
+        _run([PY, str(CHAIN / "part_audio.py"), "speech", str(VAD), str(wav), str(out)], work / "speech.log")
+        part["speech"] = json.loads(out.read_text(encoding="utf-8"))["speech"]
+        if sum(e - s for s, e in part["speech"]) < 1:  # a silent part is an empty part, not an error
+            return {**part, "sec": round(time.monotonic() - t0, 1)}
+    rttm = work / "part.rttm"
+    DIAR.run(wav, rttm, speakers)
+    spans = read_rttm(rttm) if rttm.exists() else []
+    if spans:
+        labels, out, voices = work / "labels.json", work / "transcript.json", work / "voices.json"
+        labels.write_text(json.dumps({"speakers": [{"start": s, "end": e, "speaker": k} for s, e, k in spans]}),
+                          encoding="utf-8")
+        _run([PY, str(CHAIN / "transcribe_turns.py"), str(wav), str(labels), str(out)], work / "asr.log",
+             GIPFORMER_DIR=str(HOME / "gipformer"))
+        _run([PY, str(CHAIN / "part_audio.py"), "voices", str(EMB), str(wav), str(labels), str(voices)],
+             work / "voices.log")
+        part["turns"] = json.loads(out.read_text(encoding="utf-8"))
+        part["voices"] = json.loads(voices.read_text(encoding="utf-8"))
+    return {**part, "sec": round(time.monotonic() - t0, 1)}
+
+
+def sample_print(sample: Path, work: Path) -> list[float]:
+    """The voice print of a clip of the tutor alone."""
+    wav, labels, out = work / "sample.wav", work / "sample.json", work / "sample-voice.json"
+    _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(sample), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+          str(wav)], work / "sample.log")
+    with wave.open(str(wav)) as w:
+        dur = w.getnframes() / w.getframerate()
+    labels.write_text(json.dumps({"speakers": [{"start": 0.0, "end": dur, "speaker": "tutor"}]}), encoding="utf-8")
+    _run([PY, str(CHAIN / "part_audio.py"), "voices", str(EMB), str(wav), str(labels), str(out)], work / "sample.log")
+    voices = json.loads(out.read_text(encoding="utf-8"))
+    if "tutor" not in voices:
+        raise ChainError("the voice sample is too short")
+    return voices["tutor"]
+
+
+def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
+    """The parts of one lesson, in order, as one transcript: the same answer as `run`."""
+    work.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    if not any(p["turns"] for p in parts):
+        raise ChainError("diarisation found no speech")
+    who, secs, close = link.name(parts, sample_print(sample, work) if sample is not None else None)
+    turns, speech, at = [], [], 0.0
+    for i, p in enumerate(parts):
+        turns += [{**t, "id": len(turns) + n + 1, "start": round(t["start"] + at, 2), "end": round(t["end"] + at, 2),
+                   "spk": who[(i, t["spk"])]} for n, t in enumerate(p["turns"])]
+        speech += [[s + at, e + at] for s, e in p["speech"] or []]
+        at += p["audio_s"]
+    qc = None
+    if VAD.exists() and all(p["speech"] is not None for p in parts):
+        tf, sf, out = work / "transcript.json", work / "speech.json", work / "qc.json"
+        tf.write_text(json.dumps(turns, ensure_ascii=False), encoding="utf-8")
+        sf.write_text(json.dumps({"audio_s": at, "speech": speech}), encoding="utf-8")
+        try:
+            _run([PY, str(CHAIN / "qc_transcript.py"), str(tf), str(sf), str(out), str(VAD)], work / "qc.log")
+            qc = json.loads(out.read_text(encoding="utf-8"))
+        except ChainError as e:  # a failed check does not lose the transcript
+            qc = {"verdict": "unchecked", "error": str(e)[:300]}
+    if close and qc is not None and "flags" in qc:
+        qc["flags"].append({"check": "K10 who is the tutor", "level": "warn", "where": [],
+                            "value": f"the two voices talk {secs[0] / 60:.0f} and {secs[1] / 60:.0f} minutes"})
+        qc["verdict"] = "warn" if qc["verdict"] == "clean" else qc["verdict"]
+    naming = "voice_sample" if sample is not None else "most_talk"
+    return {"turns": [{"start": t["start"], "end": t["end"], "speaker": t["spk"], "text": t.get("text", ""),
+                       "unclear": bool(t.get("unclear"))} for t in turns],
+            "naming": naming, "unsure": sample is None, "qc": qc,
+            "timing_s": {"parts": round(sum(p["sec"] for p in parts)), "finish": round(time.monotonic() - t0)}}
 
 
 def run(audio: Path, work: Path, sample: Path | None = None, speakers: int = 2) -> dict:

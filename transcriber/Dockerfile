@@ -9,7 +9,7 @@ COPY requirements.txt constraints.txt ./
 RUN pip install --no-cache-dir torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu \
  && pip install --no-cache-dir --no-deps -r requirements.txt \
  && pip install --no-cache-dir -c constraints.txt "fastapi>=0.110" "uvicorn>=0.29" "httpx>=0.27" "pydantic>=2"
-COPY runner.py service.py ./
+COPY runner.py service.py link.py ./
 COPY chain ./chain
 ENV ASR_HOME=/models THREADS=4 WORKERS=1 PYTHONUNBUFFERED=1
 EXPOSE 8090

@@ -126,11 +126,16 @@ def overlap(a0, a1, spans):
 
 
 def check(turns, wav, vad_model="silero_vad.onnx"):
-    """All checks on one lesson; returns the result (verdict, flags, windows). Turn times are seconds into wav."""
+    """All checks on one lesson; returns the result (verdict, flags, windows). Turn times are seconds into wav.
+    wav may also be a .json {"audio_s", "speech"}: the speech already found, part by part (part_audio.py)."""
     turns = [dict(t) for t in turns]
     for t in turns:
         t["words"] = re.findall(r"[^\W_]+", t["text"].lower())
-    speech, dur = vad(wav, vad_model)
+    if isinstance(wav, str) and wav.endswith(".json"):
+        known = json.load(open(wav, encoding="utf-8"))
+        speech, dur = [tuple(s) for s in known["speech"]], known["audio_s"]
+    else:
+        speech, dur = vad(wav, vad_model)
     tspans = [(t["start"], t["end"]) for t in turns if t["words"]]  # a turn with no text covers nothing
     flags = []
 
