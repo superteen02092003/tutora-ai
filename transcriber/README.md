@@ -11,13 +11,18 @@ Every call but `/health` needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
 
 | Call | Body / answer |
 |---|---|
-| `POST /jobs` | `{lesson_id, audio_url \| audio_urls, voice_sample_url?, speakers?=2}`; every URL `https://` (presigned). `audio_url` is one file; `audio_urls` (1–500) is one lesson in several files, in order. Exactly one of the two, else 422. Answer 202 `{job_id, status: "queued", position}` |
+| `POST /jobs` | `{lesson_id, audio_url \| audio_urls, voice_sample_url?, speakers?=2}`; every URL `https://` (presigned). `audio_url` is one file; `audio_urls` is one lesson in several files, in order; an item is a link, or a list of links when the file was cut in byte chunks. At most 500 links in all. Exactly one of the two, else 422. Answer 202 `{job_id, status: "queued", position}` |
 | `GET /jobs/{id}` | `{status: queued\|running\|done\|failed, wait_s, turns: [{start, end, speaker: GS\|HS, text, unclear}], naming: voice_sample\|most_talk, unsure, qc, timing_s, error?}` |
 | `GET /health` | `{ok, queued, running, oldest_wait_s}`; `oldest_wait_s` over 600 is the sign for a second server |
 
 **Several files** are downloaded, decoded one by one and joined into one audio before the chain starts. The speakers
 are told apart once over the whole lesson (without a voice sample the tutor is who talks most in the *lesson*, not in
 each file), and turn times count from the start of the first file. So no file in storage has to hold a whole lesson.
+
+**A file cut in byte chunks** (an imported file over the storage's size limit) is a nested list:
+`"audio_urls": ["https://…/one-file", ["https://…/chunk-0", "https://…/chunk-1"]]`. The chunks are plain slices of the
+file's bytes, not playable alone; they are appended in the order given, on disk, before the file is decoded. A missing
+chunk cannot be seen here, so the backend checks the count before it sends the job.
 
 The backend polls. Results stay in memory for `RESULT_TTL_H` hours (24), then are dropped.
 
@@ -30,7 +35,7 @@ backend, as today; this service sees audio and raw words only.
 ## Settings
 
 `TRANSCRIBER_TOKEN` (required), `WORKERS` (1), `THREADS` (4), `RESULT_TTL_H` (24), `MAX_AUDIO_MB` (400, all of
-a lesson's files together),
+a lesson's files and chunks together),
 `ASR_HOME` (`/models`). In `docker-compose.yml`: 3 CPUs, `THREADS=3`, 6 GB cap, so the app backend can share
 the server. One worker because a 1 h 41 min lesson peaks at 3.9 GB RAM and takes 283 s on
 Vietnix Linux 4 (4 vCPU, 8 GB), 2026-12-12; two at once would pass 7.9 GB.

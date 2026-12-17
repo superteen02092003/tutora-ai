@@ -5,7 +5,8 @@
     GET  /health      -> {ok, queued, running, oldest_wait_s}   (no token: for the uptime check)
 
 `audio_urls` is one lesson recorded in several files, in order: they are joined here into one audio before anything
-else, so the speakers are told apart and named once over the whole lesson, and turn times count from its start.
+else, so the speakers are told apart and named once over the whole lesson, and turn times count from its start. An item
+is one link (one file) or a list of links: one file cut in byte chunks, in order, whose bytes are put back together.
 
 Every call but /health needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
 One waiting line, WORKERS jobs at a time (default 1: a 1 h 41 min lesson peaks at 3.9 GB RAM on the 8 GB server,
@@ -39,19 +40,20 @@ WORKERS = int(os.environ.get("WORKERS", "1"))
 TTL = float(os.environ.get("RESULT_TTL_H", "24")) * 3600
 WORK = Path(os.environ.get("WORK_DIR", tempfile.gettempdir())) / "transcriber-jobs"
 MAX_BYTES = int(os.environ.get("MAX_AUDIO_MB", "400")) * 1024 * 1024  # a whole lesson, all its files together
-MAX_FILES = 500  # the app closes a file every 5 minutes
+MAX_LINKS = 500  # over all files and chunks; the app closes a file every 5 minutes
 
 jobs: dict[str, dict] = {}
 queue: asyncio.Queue[str]  # made in lifespan, inside the running loop
 
 
 HttpsUrl = Annotated[str, Field(pattern=r"^https://")]
+Chunks = Annotated[list[HttpsUrl], Field(min_length=1, max_length=MAX_LINKS)]
 
 
 class JobIn(BaseModel):
     lesson_id: str = Field(min_length=1, max_length=100)
     audio_url: HttpsUrl | None = None
-    audio_urls: list[HttpsUrl] | None = Field(default=None, min_length=1, max_length=MAX_FILES)
+    audio_urls: list[HttpsUrl | Chunks] | None = Field(default=None, min_length=1, max_length=MAX_LINKS)
     voice_sample_url: str | None = Field(default=None, pattern=r"^https://")
     speakers: int = Field(default=2, ge=1, le=4)
 
@@ -59,6 +61,8 @@ class JobIn(BaseModel):
     def one_source(self) -> JobIn:
         if (self.audio_url is None) == (self.audio_urls is None):
             raise ValueError("send audio_url or audio_urls, not both")
+        if sum(len(u) if isinstance(u, list) else 1 for u in self.audio_urls or []) > MAX_LINKS:
+            raise ValueError(f"more than {MAX_LINKS} links")
         return self
 
 
@@ -70,12 +74,13 @@ def auth(authorization: str = Header(default="")) -> None:
 
 
 async def fetch(url: str, dest: Path, limit: int) -> None:
-    """Download to `dest`; more than `limit` bytes is refused."""
+    """Download to the end of `dest` (a file cut in chunks is fetched chunk by chunk into one file); more than `limit`
+    bytes is refused. The bytes go to disk as they come, so no file is held in memory."""
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=300), follow_redirects=True) as c:
         async with c.stream("GET", url) as r:
             r.raise_for_status()
             n = 0
-            with open(dest, "wb") as f:
+            with open(dest, "ab") as f:
                 async for chunk in r.aiter_bytes(1 << 20):
                     n += len(chunk)
                     if n > limit:
@@ -84,13 +89,15 @@ async def fetch(url: str, dest: Path, limit: int) -> None:
 
 
 async def fetch_lesson(req: dict, d: Path) -> Path:
-    """The lesson as one audio file: the one link's file as it is, or several joined in the order given."""
-    urls = req.get("audio_urls") or [req["audio_url"]]
+    """The lesson as one audio file: the one file as it is, or several joined in the order given."""
     files, left = [], MAX_BYTES
-    for i, url in enumerate(urls):
+    for i, item in enumerate(req.get("audio_urls") or [req["audio_url"]]):
         f = d / f"audio-{i:04d}"
-        await fetch(url, f, left)
-        left -= f.stat().st_size
+        size = 0
+        for url in [item] if isinstance(item, str) else item:
+            await fetch(url, f, left - size)
+            size = f.stat().st_size
+        left -= size
         files.append(f)
     if len(files) == 1:
         return files[0]
