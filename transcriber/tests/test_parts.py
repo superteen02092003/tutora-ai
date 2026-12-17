@@ -1,11 +1,15 @@
 """Part by part: sessions fed while a lesson is recorded, the job that puts it together, and who is who across parts."""
 import array
+import inspect
 import math
 import random
+import sys
 import time
+import types
 import wave
 
 import pytest
+from fastapi.testclient import TestClient
 from test_service import H, URLS, client, wait  # noqa: F401 (client is a fixture)
 
 import link
@@ -75,7 +79,88 @@ def test_one_part_and_one_voice():
     assert link.name([part(0, _0="T:100")])[0] == {(0, "0"): "GS"}
 
 
+def test_three_labels_in_one_part_still_give_two_people():
+    """Under about 30 s of speech 3D-Speaker ignores "two speakers"."""
+    one = part(0, _0="T:150", _1="P:60", _2="T:8")
+    one["voices"]["2"] = voice("T", seed=5)
+    who, _, close = link.name([one])
+    assert who == {(0, "0"): "GS", (0, "1"): "HS", (0, "2"): "GS"} and not close
+
+
+def test_one_voice_in_every_part_is_split_only_when_unlike_and_is_a_close_call():
+    two = [part(i, _0="T:60") for i in range(6)] + [part(9, _0="P:40")]
+    who, secs, close = link.name(two)
+    assert [who[(i, "0")] for i in range(7)] == ["GS"] * 6 + ["HS"] and secs == [360, 40] and close
+    who, secs, close = link.name([part(i, _0="T:60") for i in range(6)])
+    assert set(who.values()) == {"GS"} and secs == [360, 0] and close  # nobody else was heard: said, not hidden
+    assert link.name(two, sample=voice("P", seed=77))[0][(6, "0")] == "GS"
+
+
 # ── the parts put together ──
+
+
+def test_audio_without_speech_for_the_diariser_is_an_empty_part(tmp_path, monkeypatch):
+    """The answer of chain/diar_worker.py when only Silero hears something: ok, an empty rttm."""
+    vad = tmp_path / "vad.onnx"
+    vad.write_bytes(b"x")
+    monkeypatch.setattr(runner, "VAD", vad)
+
+    def fake_run(cmd, log, **env):
+        if cmd[0] == "ffmpeg":
+            with wave.open(cmd[-1], "wb") as w:
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000), w.writeframes(bytes(2 * 16000 * 8))
+        else:
+            assert cmd[2] == "speech"  # no transcribing
+            open(cmd[-1], "w").write('{"audio_s": 8.0, "speech": [[1.0, 4.97]]}')
+
+    monkeypatch.setattr(runner, "_run", fake_run)
+    monkeypatch.setattr(runner.DIAR, "run", lambda wav, rttm, speakers: rttm.write_text("") or {"ok": True, "turns": 0})
+    p = runner.run_part(tmp_path / "a", tmp_path / "w")
+    assert p["turns"] == [] and p["voices"] == {} and p["audio_s"] == 8.0 and p["speech"] == [[1.0, 4.97]]
+    with pytest.raises(runner.ChainError, match="no speech"):  # a whole lesson of it: failed, as before
+        runner.run(tmp_path / "a", tmp_path / "w2")
+
+    def boom(*a):
+        raise runner.ChainError("diarisation: x")
+    monkeypatch.setattr(runner.DIAR, "run", boom)
+    with pytest.raises(runner.PartError) as e:
+        runner.run_part(tmp_path / "a", tmp_path / "w3")
+    assert e.value.audio_s == 8.0
+
+
+def test_the_diariser_answers_zero_turns_when_it_hears_nobody(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(set_num_threads=lambda n: None))
+    monkeypatch.syspath_prepend(str(runner.CHAIN))
+    import diar_worker
+
+    class Pipeline:
+        chunks = []
+
+        def __call__(self, wav, speaker_num=None):
+            self.do_emb_extraction(self.chunks, wav)
+            return [[0.0, 1.0, 0]]
+
+        def do_emb_extraction(self, chunks, wav):
+            return max(chunks)
+
+        def save_diar_output(self, rttm, name):
+            open(rttm, "w").write(name)
+
+    d, rttm = diar_worker.no_speech_is_told(Pipeline()), tmp_path / "a.rttm"
+    req = {"wav": str(tmp_path / "a.wav"), "rttm": str(rttm), "speakers": 2}
+    assert diar_worker.answer(d, req) == 0 and rttm.read_text() == ""
+    d.chunks = [[0.0, 1.0]]
+    assert diar_worker.answer(d, req) == 1 and rttm.read_text() == "a"
+
+
+def test_finish_names_the_minutes_of_a_part_that_could_not_be_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "VAD", tmp_path / "none")
+    res = runner.finish([part(1, _0="T:60", _1="P:20"), runner.missing_part(None), part(2, _0="T:60", _1="P:20")],
+                        tmp_path / "w")
+    assert res["turns"][2]["start"] == 600
+    assert res["qc"] == {"verdict": "unchecked", "flags": [
+        {"check": "K11 part not transcribed", "level": "warn", "where": ["05:00–10:00"],
+         "value": "1 of 3 parts could not be read"}]}
 
 
 def test_finish_shifts_times_and_warns_on_a_close_call(tmp_path, monkeypatch):
@@ -130,7 +215,7 @@ def test_cut_goes_to_the_quiet_moment_and_loses_nothing(tmp_path, monkeypatch):
 def chain(client, monkeypatch):  # noqa: F811
     """run_part and finish replaced; `made` lists the links worked on, in order."""
     c = client
-    c.made, c.fail, c.hold = [], {}, False
+    c.made, c.fail, c.hold, c.unreadable = [], {}, False, set()
 
     async def fetch(url, dest, limit):
         dest.write_text(url.split("?")[0].rsplit("/", 1)[1])
@@ -140,16 +225,20 @@ def chain(client, monkeypatch):  # noqa: F811
         while c.hold:
             time.sleep(0.01)
         c.made.append(n)
+        if n in c.unreadable:
+            raise runner.PartError("bad audio", 290.0)
         if c.fail.get(n, 0):
             c.fail[n] -= 1
             raise runner.ChainError("bad part")
         return {"audio_s": 300.0, "speech": [], "turns": [n], "voices": {}, "sec": 1.0}
 
     def finish(parts, work, sample=None):
-        return {"turns": [p["turns"][0] for p in parts], "naming": "most_talk", "unsure": True, "qc": None,
+        c.parts = parts
+        return {"turns": [p["turns"][0] for p in parts if p["turns"]], "naming": "most_talk", "unsure": True, "qc": None,
                 "timing_s": {"parts": len(parts), "finish": 0}}
 
     monkeypatch.setattr(service, "fetch", fetch)
+    monkeypatch.setattr(service, "RETRY_WAIT_S", 0)
     monkeypatch.setattr(runner, "run_part", run_part)
     monkeypatch.setattr(runner, "finish", finish)
     return c
@@ -290,3 +379,115 @@ def test_bad_part_jobs_are_refused(chain, over):
 def test_sessions_need_the_token(chain):
     assert chain.put(f"/sessions/{SID}/parts", json={"parts": [{"key": "a", "audio_url": "https://x/a"}]}).status_code == 401
     assert chain.delete(f"/sessions/{SID}").status_code == 401
+
+
+def post(c, *names, sid=SID):
+    body = {"lesson_id": "L1", "by_part": True, "session": sid, "part_keys": [f"{n}:1" for n in names],
+            "audio_urls": [f"https://example.test/{n}" for n in names]}
+    return c.post("/jobs", json=body, headers=H).json()
+
+
+def state(c, jid):
+    return c.get(f"/jobs/{jid}", headers=H).json()
+
+
+def test_one_part_that_cannot_be_read_does_not_lose_the_lesson(chain):
+    chain.unreadable = {"b"}
+    res, _ = finish_lesson(chain, "a", "b", "c")
+    assert res["status"] == "done" and res["turns"] == ["a", "c"] and chain.made.count("b") == 2
+    assert [p["audio_s"] for p in chain.parts] == [300, 290, 300] and chain.parts[1]["missing"]
+    res, _ = finish_lesson(chain, "d", "b", sid="cd" * 16)  # half of it
+    assert res["status"] == "failed" and "bad audio" in res["error"]
+
+
+def test_the_next_job_uses_the_parts_the_failed_one_made(chain):
+    chain.fail = {"c": 2}
+    assert finish_lesson(chain, "a", "b", "c", "d")[0]["status"] == "failed"
+    until(lambda: not service.running)
+    res, _ = finish_lesson(chain, "a", "b", "c", "d")
+    assert res["turns"] == ["a", "b", "c", "d"] and service.sessions == {}
+    assert chain.made.count("a") == chain.made.count("b") == 1 and chain.made.count("c") == 3
+
+
+def test_audio_that_could_not_be_fetched_is_fetched_again_after_a_pause(chain, monkeypatch):
+    monkeypatch.setattr(service, "RETRY_WAIT_S", 0.3)
+    chain.fail = {"a": 1}
+    t = time.monotonic()
+    assert finish_lesson(chain, "a")[0]["status"] == "done" and time.monotonic() - t >= 0.3
+
+
+def test_a_job_is_running_when_its_first_piece_is(chain):
+    chain.hold = True
+    put(chain, "x")
+    until(lambda: len(service.running) == 1)
+    job = post(chain, "y", sid="cd" * 16)
+    assert job["status"] == "queued" and job["position"] == 1
+    until(lambda: len(service.waiting) == 1)
+    assert state(chain, job["job_id"])["status"] == "queued"
+    other = post(chain, "x")  # its part is being made already
+    until(lambda: state(chain, other["job_id"])["status"] == "running")
+    chain.hold = False
+    assert wait(chain, job["job_id"])["status"] == "done"
+    wait(chain, other["job_id"])
+
+
+def test_finished_lessons_take_turns(chain):
+    chain.hold = True
+    long = post(chain, *(f"i{n}" for n in range(6)))
+    until(lambda: len(service.waiting) == 5)
+    short = post(chain, "s", sid="cd" * 16)
+    until(lambda: len(service.waiting) == 6)
+    whole = chain.post("/jobs", json={"lesson_id": "L2", "audio_url": URLS[0]}, headers=H).json()
+    chain.hold = False
+    ran = [wait(chain, j["job_id"])["status"] for j in (short, whole)]
+    assert ran == ["done", "done"] and wait(chain, long["job_id"])["status"] == "done"
+    assert chain.made.index("s") <= 2
+    assert service.jobs[whole["job_id"]]["finished"] < service.jobs[long["job_id"]]["finished"]
+
+
+def test_a_discard_stops_the_job_at_work_on_the_session(chain):
+    chain.hold = True
+    job = post(chain, "a", "b")
+    until(lambda: len(service.running) == 1 and len(service.waiting) == 1)
+    assert chain.delete(f"/sessions/{SID}", headers=H).status_code == 204
+    chain.hold = False
+    res = wait(chain, job["job_id"])
+    assert res["status"] == "failed" and "dropped" in res["error"] and chain.made in ([], ["a"])
+    assert service.sessions == {}
+
+
+def test_two_jobs_of_one_lesson_share_the_session(chain):
+    """The backend posts again when it lost sight of the first job."""
+    chain.hold = True
+    one, two = post(chain, "a", "b"), post(chain, "a", "b")
+    until(lambda: service.sessions[SID]["jobs"] == 2)
+    chain.hold = False
+    assert wait(chain, one["job_id"])["status"] == wait(chain, two["job_id"])["status"] == "done"
+    assert chain.made == ["a", "b"] and service.sessions == {}
+
+
+def test_an_idle_session_goes_by_itself_but_not_under_a_job(chain, monkeypatch):
+    put(chain, "a")
+    until(lambda: chain.made == ["a"])
+    service.sessions[SID]["seen"] -= service.SESSION_TTL + 1
+    service.sessions[SID]["jobs"] = 1
+    service.sweep()
+    assert SID in service.sessions
+    service.sessions[SID]["jobs"] = 0
+    monkeypatch.setattr(service, "SWEEP_S", 0.02)
+    with TestClient(service.app):  # a fresh start reads SWEEP_S; nobody calls it
+        service.sessions[SID] = service.new_session()
+        service.sessions[SID]["seen"] = 0
+        until(lambda: service.sessions == {})
+
+
+def test_state_is_touched_on_the_event_loop_only():
+    """A plain `def` handler runs in a thread: it met "Set changed size during iteration"."""
+    ours = [r for r in service.app.routes if getattr(r, "endpoint", None) and r.endpoint.__module__ == "service"]
+    assert len(ours) == 5 and all(inspect.iscoroutinefunction(r.endpoint) for r in ours)
+
+
+def test_by_part_knows_two_speakers_only(chain):
+    body = {"lesson_id": "L1", "audio_url": URLS[0], "speakers": 3}
+    assert chain.post("/jobs", json={**body, "by_part": True}, headers=H).status_code == 422
+    assert chain.post("/jobs", json=body, headers=H).status_code == 202

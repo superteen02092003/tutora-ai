@@ -31,6 +31,14 @@ class ChainError(RuntimeError):
     pass
 
 
+class PartError(ChainError):
+    """The models or the decoder cannot read this part; `audio_s` is its length, when it was decoded."""
+
+    def __init__(self, message: str, audio_s: float | None) -> None:
+        super().__init__(message)
+        self.audio_s = audio_s
+
+
 class WarmDiarizer:
     """One long-lived `chain/diar_worker.py` process holding 3D-Speaker's models (about 40 s of start-up saved
     per job, measured 2026-12-12). Started on first use or by `start()`; restarted if it dies; a lock keeps one
@@ -169,14 +177,27 @@ def cut(wav: Path, work: Path) -> list[Path]:
 
 def run_part(audio: Path, work: Path, speakers: int = 2) -> dict:
     """One 5-minute part by itself: its turns under labels that mean nothing outside it, the print of each label, and
-    where there is speech. `finish` puts the parts of a lesson together."""
+    where there is speech. `finish` puts the parts of a lesson together. A part that cannot be read is a PartError."""
     work.mkdir(parents=True, exist_ok=True)
+    known: dict[str, float] = {}
+    try:
+        return _run_part(audio, work, speakers, known)
+    except ChainError as e:
+        raise PartError(str(e), known.get("audio_s")) from e
+
+
+def missing_part(audio_s: float | None) -> dict:
+    """In place of a part that could not be read: `finish` keeps its time and says that its words are missing."""
+    return {"audio_s": audio_s or float(PART_S), "speech": [], "turns": [], "voices": {}, "sec": 0.0, "missing": True}
+
+
+def _run_part(audio: Path, work: Path, speakers: int, known: dict[str, float]) -> dict:
     t0 = time.monotonic()
     wav = work / "part.wav"
     _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
           str(wav)], work / "decode.log")
     with wave.open(str(wav)) as w:
-        audio_s = w.getnframes() / w.getframerate()
+        audio_s = known["audio_s"] = w.getnframes() / w.getframerate()
     part: dict = {"audio_s": round(audio_s, 2), "speech": None, "turns": [], "voices": {}}
     if VAD.exists():
         out = work / "speech.json"
@@ -215,6 +236,10 @@ def sample_print(sample: Path, work: Path) -> list[float]:
     return voices["tutor"]
 
 
+def _mmss(s: float) -> str:
+    return f"{int(s // 60):02d}:{int(s % 60):02d}"
+
+
 def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
     """The parts of one lesson, in order, as one transcript: the same answer as `run`."""
     work.mkdir(parents=True, exist_ok=True)
@@ -222,11 +247,13 @@ def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
     if not any(p["turns"] for p in parts):
         raise ChainError("diarisation found no speech")
     who, secs, close = link.name(parts, sample_print(sample, work) if sample is not None else None)
-    turns, speech, at = [], [], 0.0
+    turns, speech, lost, at = [], [], [], 0.0
     for i, p in enumerate(parts):
         turns += [{**t, "id": len(turns) + n + 1, "start": round(t["start"] + at, 2), "end": round(t["end"] + at, 2),
                    "spk": who[(i, t["spk"])]} for n, t in enumerate(p["turns"])]
         speech += [[s + at, e + at] for s, e in p["speech"] or []]
+        if p.get("missing"):
+            lost.append(f"{_mmss(at)}–{_mmss(at + p['audio_s'])}")
         at += p["audio_s"]
     qc = None
     if VAD.exists() and all(p["speech"] is not None for p in parts):
@@ -240,7 +267,13 @@ def finish(parts: list[dict], work: Path, sample: Path | None = None) -> dict:
             qc = {"verdict": "unchecked", "error": str(e)[:300]}
     if close and qc is not None and "flags" in qc:
         qc["flags"].append({"check": "K10 who is the tutor", "level": "warn", "where": [],
-                            "value": f"the two voices talk {secs[0] / 60:.0f} and {secs[1] / 60:.0f} minutes"})
+                            "value": f"the two voices talk {secs[0] / 60:.0f} and {secs[1] / 60:.0f} minutes"
+                            if secs[1] else "only one voice was told apart"})
+        qc["verdict"] = "warn" if qc["verdict"] == "clean" else qc["verdict"]
+    if lost:  # said even when the other checks could not run
+        qc = qc or {"verdict": "unchecked"}
+        qc.setdefault("flags", []).append({"check": "K11 part not transcribed", "level": "warn", "where": lost,
+                                           "value": f"{len(lost)} of {len(parts)} parts could not be read"})
         qc["verdict"] = "warn" if qc["verdict"] == "clean" else qc["verdict"]
     naming = "voice_sample" if sample is not None else "most_talk"
     return {"turns": [{"start": t["start"], "end": t["end"], "speaker": t["spk"], "text": t.get("text", ""),

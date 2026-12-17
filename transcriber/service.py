@@ -20,8 +20,10 @@ is one link (one file) or a list of links: one file cut in byte chunks, in order
 
 Every call but /health needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
 One waiting line, WORKERS pieces of work at a time (default 1: a 1 h 41 min lesson in one piece peaks at 3.9 GB RAM on
-the 8 GB server, 2026-12-12); what a finished lesson waits for goes before the parts of lessons still running. Audio is fetched into a job folder and the folder is deleted when the job ends; results stay in memory
-only, for RESULT_TTL_H hours (default 24), then are dropped; a session not touched for SESSION_TTL_H hours (6) too. Nothing about a lesson is written to disk past its job.
+the 8 GB server, 2026-12-12); what a finished lesson waits for goes before the parts of lessons still running, and finished
+lessons take turns. Audio is fetched into a job folder and the folder is deleted when the job ends; results stay in
+memory only, for RESULT_TTL_H hours (default 24), then are dropped; a session not touched for SESSION_TTL_H hours (6)
+too. Nothing about a lesson is written to disk past its job.
 """
 from __future__ import annotations
 
@@ -57,10 +59,16 @@ MAX_LINKS = 500  # over all files and chunks; the app closes a file every 5 minu
 
 FIRST, LATER = 0, 1  # in the waiting line: what a finished lesson waits for; a part of a lesson still running
 TRIES = 3  # of one part of a session
+RETRY_WAIT_S = 10.0  # before audio that could not be fetched is fetched again
+SWEEP_S = 300.0
 
 jobs: dict[str, dict] = {}
-sessions: dict[str, dict] = {}  # id -> {"parts": {key: Task}, "seen": time}
-queue: asyncio.PriorityQueue  # of (FIRST | LATER, number, Task); made in lifespan, inside the running loop
+sessions: dict[str, dict] = {}  # id -> new_session(), its "parts" {key: Task}
+queue: asyncio.PriorityQueue  # of (FIRST | LATER, place, number, Task); made in lifespan, inside the running loop
+# The place of the FIRST piece taken last. A finished lesson's pieces get this place and the ones after it, so lessons
+# take turns, a piece each: one with a single part left, or a whole lesson in one piece, does not wait for all 48 parts
+# of an import.
+line_at = 0
 waiting: set[Task] = set()
 running: set[Task] = set()
 together: set[asyncio.Task] = set()  # the by-part jobs being put together
@@ -77,9 +85,12 @@ class Task:
         self.tries = 0
         self.result: dict | None = None
         self.error: str | None = None
+        self.unreadable = False  # the error is the part's own (runner.PartError), not the network's or the disk's
+        self.audio_s: float | None = None
+        self.users: list[dict] = []  # the jobs that wait for it
         self.ended = asyncio.Event()
 
-    def put(self, order: int) -> None:
+    def put(self, order: int, place: int = 0) -> None:
         """In the line, or further to the front when it waits already."""
         if self.status in ("running", "done"):
             return
@@ -87,7 +98,7 @@ class Task:
             self.status, self.created, self.error = "queued", time.time(), None
             self.ended.clear()
             waiting.add(self)
-        queue.put_nowait((order, next(number), self))
+        queue.put_nowait((order, place, next(number), self))
 
     def drop(self) -> None:
         """Nobody needs it any more: the line passes over it."""
@@ -126,6 +137,8 @@ class JobIn(BaseModel):
                 raise ValueError("part_keys needs by_part, session and one key per file")
             if len(set(self.part_keys)) != len(self.part_keys) or any(isinstance(u, list) for u in urls):
                 raise ValueError("a part is one file with a key of its own")
+        if self.by_part and self.speakers != 2:
+            raise ValueError("by_part knows two speakers only")
         return self
 
 
@@ -203,48 +216,89 @@ async def result_of(task: Task) -> dict:
     return task.result
 
 
-async def all_parts(make: list[Callable[[], Task]], have: list[Task | None]) -> list[dict]:
-    """Every part's result, in order: the one there is, else (or when it failed) one made now, tried twice."""
-    tasks = [t if t is not None and t.status not in ("failed", "dropped") else m() for t, m in zip(have, make)]
+def begin(j: dict) -> None:
+    if j["status"] == "queued":
+        j.update(status="running", started=time.time())
+
+
+def need(j: dict, task: Task) -> Task:
+    """The job waits for this piece: it is running from the moment its first piece is."""
+    task.users.append(j)
+    if task.status == "running":
+        begin(j)
+    return task
+
+
+async def all_parts(j: dict, make: list[Callable[[], Task]], have: list[Task | None],
+                    keep: Callable[[int, Task], None] = lambda i, t: None) -> list[dict]:
+    """Every part's result, in order: the one there is, else (or when it failed) one made now, tried twice. A part that
+    cannot be read twice is left out, and `finish` says so; with half of them or more left out the lesson has failed,
+    as it has when audio cannot be fetched twice. `keep` is told of each piece made here."""
+    tasks: list[Task] = []
+
+    def made(i: int) -> Task:
+        t = make[i]()
+        keep(i, t)
+        return t
     try:
+        for i, t in enumerate(have):
+            tasks.append(need(j, t if t is not None and t.status not in ("failed", "dropped") else made(i)))
+        place = line_at
         for t in tasks:
-            t.put(FIRST)
-        out = []
-        for i, m in enumerate(make):
-            try:
-                out.append(await result_of(tasks[i]))
-            except runner.ChainError:
-                tasks[i] = m()
-                tasks[i].put(FIRST)
-                out.append(await result_of(tasks[i]))
+            if t.status not in ("running", "done"):
+                t.put(FIRST, place)
+                place += 1
+        out, lost = [], 0
+        for i in range(len(make)):
+            await tasks[i].ended.wait()
+            if tasks[i].status == "failed":
+                if not tasks[i].unreadable:
+                    await asyncio.sleep(RETRY_WAIT_S)  # storage or the network: a moment later it may be back
+                tasks[i] = need(j, made(i))
+                tasks[i].put(FIRST, line_at)
+                await tasks[i].ended.wait()
+            t = tasks[i]
+            if t.status == "failed" and t.unreadable:
+                lost += 1
+                if 2 * lost >= len(make):
+                    raise runner.ChainError(t.error)
+                out.append(runner.missing_part(t.audio_s))
+            else:
+                out.append(await result_of(t))
         return out
-    except BaseException:  # one part failed twice, or the service stops: the others are not needed
+    except BaseException:  # the job failed, or the service stops: what only this job waits for is not needed
         for t in tasks:
-            if t not in have:
+            t.users = [u for u in t.users if u is not j]
+            if t not in have and not t.users and t.status == "queued":
                 t.drop()
         raise
 
 
 async def work_by_part(jid: str) -> None:
-    """Put a lesson together from its parts. Waits outside the line, so it never holds a worker."""
+    """Put a lesson together from its parts. Waits outside the line, so it never holds a worker. The parts made here go
+    in the lesson's session too, so another job of the same lesson, after a failure, finds them."""
     j = jobs[jid]
-    j.update(status="running", started=time.time())
     req, d = j["req"], WORK / jid
+    s = None
+    if req["session"]:
+        s = sessions.setdefault(req["session"], new_session())
+        s["jobs"] += 1
     try:
         d.mkdir(parents=True, exist_ok=True)
         if req["part_keys"] is not None:
-            known = sessions.get(req["session"], {"parts": {}})["parts"]
+            keys, known = req["part_keys"], s["parts"]
             urls = req["audio_urls"] or [req["audio_url"]]
-            parts = await all_parts([lambda u=u: part_of_link(u) for u in urls], [known.get(k) for k in req["part_keys"]])
+            parts = await all_parts(j, [lambda u=u: part_of_link(u) for u in urls], [known.get(k) for k in keys],
+                                    lambda i, t: known.update({keys[i]: t}))
         else:
             async def prepare(_: Path) -> dict:
                 audio = await fetch_lesson(req, d)
                 joined = audio if audio.suffix == ".wav" else await asyncio.to_thread(runner.join, [audio], d / "joined")
                 return {"files": await asyncio.to_thread(runner.cut, joined, d / "parts")}
-            ready = Task(prepare)
-            ready.put(FIRST)
+            ready = need(j, Task(prepare))
+            ready.put(FIRST, line_at)
             files = (await result_of(ready))["files"]
-            parts = await all_parts([lambda f=f: part_of_file(f) for f in files], [None] * len(files))
+            parts = await all_parts(j, [lambda f=f: part_of_file(f) for f in files], [None] * len(files))
 
         async def put_together(w: Path) -> dict:
             sample = None
@@ -252,21 +306,33 @@ async def work_by_part(jid: str) -> None:
                 sample = w / "sample"
                 await fetch(req["voice_sample_url"], sample, MAX_BYTES)
             return await asyncio.to_thread(runner.finish, parts, w / "out", sample)
-        last = Task(put_together)
-        last.put(FIRST)
+        last = need(j, Task(put_together))
+        last.put(FIRST, line_at)
         res = dict(await result_of(last))
+        if s is not None and s["gone"]:
+            raise runner.ChainError("dropped")
         res["timing_s"] = {**res["timing_s"], "total": round(time.time() - j["created"])}
         j.update(status="done", **res)
-        if req["session"]:
-            end_session(req["session"])
-        log.info("transcriber job %s lesson %s done by part: %d parts, %d turns, %s", jid, req["lesson_id"], len(parts),
-                 len(res["turns"]), res["timing_s"])
+        log.info("transcriber job %s lesson %s done by part: %d parts, %d not readable, %d turns, %s", jid,
+                 req["lesson_id"], len(parts), sum(bool(p.get("missing")) for p in parts), len(res["turns"]),
+                 res["timing_s"])
     except Exception as e:  # noqa: BLE001 — every failure goes back to the backend as a failed job
         j.update(status="failed", error=scrub(e))
         log.warning("transcriber job %s lesson %s failed: %s", jid, req["lesson_id"], j["error"])
     finally:
         forget_links(j)
         shutil.rmtree(d, ignore_errors=True)
+        if s is not None:
+            s["jobs"] -= 1
+            s["seen"] = time.time()
+            s["over"] = s["over"] or j["status"] == "done"
+            if s["over"] and not s["jobs"] and sessions.get(req["session"]) is s:
+                end_session(req["session"])
+
+
+def new_session() -> dict:
+    """`jobs`: how many wait for its parts now; `over`: a job is done with it; `gone`: the recording was discarded."""
+    return {"parts": {}, "seen": time.time(), "jobs": 0, "over": False, "gone": False}
 
 
 def forget_links(j: dict) -> None:
@@ -276,8 +342,11 @@ def forget_links(j: dict) -> None:
 
 
 def end_session(sid: str) -> None:
-    for t in sessions.pop(sid, {"parts": {}})["parts"].values():
-        t.drop()
+    s = sessions.pop(sid, None)
+    if s is not None:
+        s["gone"] = True  # a job still at work on it stops
+        for t in s["parts"].values():
+            t.drop()
 
 
 async def work_one(jid: str) -> None:
@@ -304,12 +373,17 @@ async def work_one(jid: str) -> None:
 
 
 async def worker() -> None:
+    global line_at
     while True:
-        _, _, task = await queue.get()
+        order, place, _, task = await queue.get()
         if task.status != "queued" or task.run is None:
             continue  # done from a place nearer the front, or dropped
+        if order == FIRST:
+            line_at = max(line_at, place)
         task.status = "running"
         task.tries += 1
+        for j in task.users:
+            begin(j)
         waiting.discard(task)
         running.add(task)
         d = WORK / uuid.uuid4().hex
@@ -319,9 +393,10 @@ async def worker() -> None:
             task.status = "done"
         except Exception as e:  # noqa: BLE001 — told to whoever waits for it
             task.status, task.error = "failed", scrub(e)
+            task.unreadable, task.audio_s = isinstance(e, runner.PartError), getattr(e, "audio_s", None)
             log.warning("transcriber piece failed: %s", task.error)
         finally:
-            task.run = None  # it holds the link
+            task.run, task.users = None, []  # `run` holds the link
             running.discard(task)
             shutil.rmtree(d, ignore_errors=True)
             task.ended.set()
@@ -331,14 +406,21 @@ def sweep() -> None:
     now = time.time()
     for jid in [k for k, j in jobs.items() if j.get("finished") and now - j["finished"] > TTL]:
         jobs.pop(jid, None)
-    for sid in [k for k, s in sessions.items() if now - s["seen"] > SESSION_TTL]:
+    for sid in [k for k, s in sessions.items() if not s["jobs"] and now - s["seen"] > SESSION_TTL]:
         end_session(sid)
+
+
+async def sweeping() -> None:
+    """So that a limit holds on a night when nobody calls."""
+    while True:
+        await asyncio.sleep(SWEEP_S)
+        sweep()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global queue
-    queue = asyncio.PriorityQueue()
+    global queue, line_at
+    queue, line_at = asyncio.PriorityQueue(), 0
     sessions.clear()
     waiting.clear()
     running.clear()
@@ -346,7 +428,7 @@ async def lifespan(_: FastAPI):
     WORK.mkdir(parents=True, exist_ok=True)
     if os.environ.get("WARM_DIARISER", "1") == "1" and os.environ.get("WARM_AT_START", "1") == "1":
         asyncio.get_running_loop().run_in_executor(None, runner.DIAR.start)  # load models before the first job
-    tasks = [asyncio.create_task(worker()) for _ in range(WORKERS)]
+    tasks = [asyncio.create_task(sweeping()), *(asyncio.create_task(worker()) for _ in range(WORKERS))]
     yield
     for t in [*tasks, *together]:
         t.cancel()
@@ -355,8 +437,12 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="TopTutor transcriber", lifespan=lifespan)
 
 
+# Every handler is `async def`: the jobs, the sessions and the line are touched on the event loop only, never in a thread.
+
+
 @app.get("/health")
-def health() -> dict:
+async def health() -> dict:
+    """Counts pieces of work, not lessons: a part, the joining of a lesson, or a whole lesson in one piece."""
     return {"ok": True, "queued": len(waiting), "running": len(running),
             "oldest_wait_s": round(time.time() - min(t.created for t in waiting)) if waiting else 0}
 
@@ -366,11 +452,11 @@ async def put_parts(body: PartsIn, sid: str = UrlPath(pattern=SESSION_ID)) -> di
     """The parts of a lesson still being recorded, all that are uploaded so far: a part known already is left alone, one
     that failed is tried again, up to TRIES times."""
     sweep()
-    s = sessions.setdefault(sid, {"parts": {}})
+    s = sessions.setdefault(sid, new_session())
     s["seen"] = time.time()
     for p in body.parts:
         t = s["parts"].get(p.key)
-        if t is None or (t.status == "failed" and t.tries < TRIES):
+        if t is None or t.status == "dropped" or (t.status == "failed" and t.tries < TRIES):
             new = part_of_link(p.audio_url)
             new.tries = t.tries if t is not None else 0
             s["parts"][p.key] = new
@@ -397,12 +483,12 @@ async def create(body: JobIn) -> dict:
         async def whole(_: Path) -> dict:
             await work_one(jid)
             return {}
-        Task(whole).put(FIRST)
-    return {"job_id": jid, "status": "queued", "position": len(waiting)}
+        Task(whole).put(FIRST, line_at)
+    return {"job_id": jid, "status": "queued", "position": len(waiting) + body.by_part}  # itself included
 
 
 @app.get("/jobs/{jid}", dependencies=[Depends(auth)])
-def get(jid: str) -> dict:
+async def get(jid: str) -> dict:
     sweep()
     j = jobs.get(jid)
     if j is None:

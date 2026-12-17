@@ -11,9 +11,9 @@ Every call but `/health` needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
 
 | Call | Body / answer |
 |---|---|
-| `POST /jobs` | `{lesson_id, audio_url \| audio_urls, voice_sample_url?, speakers?=2}`; every URL `https://` (presigned). `audio_url` is one file; `audio_urls` is one lesson in several files, in order; an item is a link, or a list of links when the file was cut in byte chunks. At most 500 links in all. Exactly one of the two, else 422. Answer 202 `{job_id, status: "queued", position}` |
+| `POST /jobs` | `{lesson_id, audio_url \| audio_urls, voice_sample_url?, speakers?=2}`; every URL `https://` (presigned). `audio_url` is one file; `audio_urls` is one lesson in several files, in order; an item is a link, or a list of links when the file was cut in byte chunks. At most 500 links in all. Exactly one of the two, else 422. Answer 202 `{job_id, status: "queued", position}`; `position` counts pieces of work, its own first one included |
 | `GET /jobs/{id}` | `{status: queued\|running\|done\|failed, wait_s, turns: [{start, end, speaker: GS\|HS, text, unclear}], naming: voice_sample\|most_talk, unsure, qc, timing_s, error?}` |
-| `GET /health` | `{ok, queued, running, oldest_wait_s}`; `oldest_wait_s` over 600 is the sign for a second server |
+| `GET /health` | `{ok, queued, running, oldest_wait_s}`; `queued` and `running` count pieces of work, not lessons: a part, the joining of a lesson, or a whole lesson in one piece. `oldest_wait_s` over 600 is the sign for a second server |
 
 **Several files** are downloaded, decoded one by one and joined into one audio before the chain starts. The speakers
 are told apart once over the whole lesson (without a voice sample the tutor is who talks most in the *lesson*, not in
@@ -30,14 +30,23 @@ finds which voice of one part is which person in the next. Memory does not grow 
 - *While recording:* `PUT /sessions/{id}/parts {parts: [{key, audio_url}]}` with every part uploaded so far (202, the
   state of each; known ones are left alone). `id` is 16-64 hex characters of the backend's choosing. At the end
   `POST /jobs {…, by_part: true, session, part_keys}`, one key per file: what the session has is used, the rest is made
-  from the links, so a restart costs time and never a lesson. `DELETE /sessions/{id}` forgets a discarded recording.
+  from the links, so a restart costs time and never a lesson. What a failed job made stays in the session for the next
+  one. `DELETE /sessions/{id}` forgets a recording, and fails a job still at work on it.
 - *Imported audio:* `by_part: true` without keys; it is joined and cut here, at quiet moments.
-- The line is ordered: what a finished lesson waits for comes before parts of lessons still running.
+- Two speakers only: `by_part` with another `speakers` is a 422.
+- The line is ordered: what a finished lesson waits for comes before parts of lessons still running, and finished lessons
+  take turns, a piece each (a whole lesson in one piece counts as one). A job is `running` once its first piece is.
+- *A part that cannot be read* (decoder or models, twice) is left out, its minutes named in the flag `K11 part not
+  transcribed`; with half of the parts or more like that the job fails. A part in which the diariser hears nobody is an
+  empty part. Audio that cannot be fetched twice, 10 s apart, fails the job.
+- With under about 30 s of speech 3D-Speaker finds 1 to 4 voices, not 2; `link.py` still makes two people of them. When
+  no part has two voices, the two least alike in the lesson start the groups if they are unlike enough (a guess from 6
+  lessons, not tried on such a lesson), and `K10` is set; it is also set when only one voice was found.
 - Measured 2026-12-17 on 6 lessons of 3 tutors against the whole-lesson run: the same role for 91-99% of the speaking
   time. Without a voice sample the tutor is who talks most; when the two talk about equally long (under 1.5 times), the
   answer carries the flag `K10 who is the tutor` (in 1 of the 6 the guess was wrong, in the whole-lesson run as well).
 
-The backend polls. Results stay in memory for `RESULT_TTL_H` hours (24), then are dropped.
+The backend polls. A session not touched for `SESSION_TTL_H` hours (6) is dropped, checked every 5 minutes. Results stay in memory for `RESULT_TTL_H` hours (24), then are dropped.
 
 ## What it keeps
 
