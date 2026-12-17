@@ -10,7 +10,6 @@ The code checks (_check_chain, _check_tutor_errors, verify_statuses, derive_help
 """
 import asyncio
 import logging
-import re
 from typing import Optional
 
 from . import minutes, skill_map
@@ -145,11 +144,11 @@ async def _finish(a: dict, segments: list[dict], model: str, llm: LLM) -> dict:
         g["rank"] = i + 1  # a voted gap brings the rank of its own run; the app sorts by it
         if g.get("names"):
             # The app shows the title as it is; older builds know no "names".
-            g["title"] = "Chưa chắc: " + " hoặc ".join(short_name(x["title"]) for x in g["names"])
+            g["title"] = "Chưa chắc: " + " hoặc ".join(v2.short_name(x["title"]) for x in g["names"])
     out = {"version": VERSION, "model": model, "map": a["map"], "chains": a["chains"], "synthesis": synth,
            "plan": dict(a["plan"], check=written["check"]),
            "tutor_errors": a["tutor_errors"], "habits": synth.get("habits"), "slips": synth.get("slips"),
-           "report": {"zalo": written["zalo"]}, "minutes": mins, "tips": written["tips"], "dropped": a["dropped"] + d4 + d5}
+           "report": {"zalo": written["zalo"], "homework_source": written["homework_source"]}, "minutes": mins, "tips": written["tips"], "dropped": a["dropped"] + d4 + d5}
     if a.get("votes"):
         out["votes"] = a["votes"]
         # The app reads the plan, not the votes: it says so when fewer analyses than planned were made.
@@ -160,12 +159,6 @@ async def _finish(a: dict, segments: list[dict], model: str, llm: LLM) -> dict:
             g["node"], g["level"] = None, "open"  # an open name counts for no skill in the pupil's profile
             g.pop("star", None)
     return out
-
-
-def short_name(title: str) -> str:
-    """A skill name without its bracketed detail, first letter small unless it is a formula or a name."""
-    s = re.split(r"\s*[(:;]", title.strip(), maxsplit=1)[0] or title.strip()
-    return s[:1].lower() + s[1:]
 
 
 def _open_gap(runs: list[dict]) -> Optional[dict]:

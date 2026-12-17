@@ -102,10 +102,54 @@ def test_s4_tip_must_sit_on_a_candidate_moment_and_text_has_no_ids():
                            "check": [{"say": "Hỏi: 6*2", "problem": "6*2", "answer": "12"}, {"say": "Hỏi", "problem": "6*2", "answer": "13"}]}}
     out, dropped = asyncio.run(v2.s4(fake(ans), "m", PROBS, gaps, {"habits": []}, _chains(), [], SEGS))
     assert list(out["tips"]) == ["did_well"] and out["tips"]["did_well"]["quote"] == "không phải ac mà là ab"
-    assert "G1" not in out["zalo"]["notes"] and out["zalo"]["homework"].startswith("Bản ghi chưa ghi nhận")
+    assert "G1" not in out["zalo"]["notes"] and out["zalo"]["homework"] == "Gợi ý luyện thêm: x"
     assert [c["answer"] for c in out["check"]] == ["12"]
     assert {"step": "S4", "label": "tips.try_next", "reason": "seg_not_a_candidate_moment"} in dropped
     assert all(d["reason"] in ("seg_not_a_candidate_moment", "sympy_wrong_answer") for d in dropped)  # r9 logs a wrong check answer
+
+
+# --- homework nobody set in the recording: Topi suggests the kinds of exercises (decision 2026-12-16)
+
+def _homework(text, gaps, tasks=(), probs=PROBS):
+    ans = {"topi2_write": {"zalo": {"content": "a", "homework": text, "notes": "b"}}}
+    out, dropped = asyncio.run(v2.s4(fake(ans), "m", probs, gaps, {"habits": []}, _chains(), list(tasks), SEGS))
+    return out["zalo"]["homework"], out["homework_source"], [d["reason"] for d in dropped]
+
+
+FOCUS = {"node": "H8.03", "title": "Định lí Thalès trong tam giác (thuận, đảo); đường trung bình", "mistake": "m", "role": "focus"}
+NEXT = {"node": "H8.02", "title": "Tính chất hình thang cân, hình bình hành", "mistake": "m", "role": "next"}
+
+
+def test_homework_heard_in_the_lesson_is_kept_as_it_is():
+    text = "Con làm bài 4, 5 trang 80, nộp thứ sáu."
+    assert _homework(text, [FOCUS], [{"task": "bài 4, 5 trang 80", "due": "thứ sáu"}]) == (text, "heard", [])
+
+
+def test_no_homework_heard_gives_a_suggestion_marked_as_one():
+    got = _homework("Dạng chứng minh đường trung bình của tam giác, nhớ nêu đủ hai trung điểm", [FOCUS])
+    assert got == ("Gợi ý luyện thêm: dạng chứng minh đường trung bình của tam giác, nhớ nêu đủ hai trung điểm", "suggested", [])
+    assert _homework("Gợi ý luyện thêm: dạng tìm x", [FOCUS])[0] == "Gợi ý luyện thêm: dạng tìm x"
+
+
+def test_a_suggestion_never_names_what_nobody_said():
+    by_code = "Gợi ý luyện thêm: dạng bài về định lí Thalès trong tam giác và tính chất hình thang cân, hình bình hành"
+    for text in ("Làm bài 4.6 trong sách", "dạng tìm x, ba đến năm bài", "dạng tìm x trang tám mươi", "dạng tìm x, nộp vào thứ sáu",
+                 "gia sư giao dạng tìm x", "dạng tìm x, hạn nộp ngày mai"):
+        assert _homework(text, [FOCUS, NEXT]) == (by_code, "suggested", ["suggestion_names_what_nobody_said"]), text
+    for text in ("dạng tìm x, hạn chế nhầm dấu", "dạng chứng minh, nhớ nêu đủ hai trung điểm", "một dạng bài về bước thứ hai"):
+        assert _homework(text, [FOCUS])[2] == [], text
+
+
+def test_the_old_sentence_or_an_empty_answer_still_gives_a_suggestion():
+    assert _homework("Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần.", [FOCUS])[:2] == (
+        "Gợi ý luyện thêm: dạng bài về định lí Thalès trong tam giác", "suggested")
+    unsure = dict(FOCUS, names=[{"node": "H8.03", "title": "a"}, {"node": "H7.05", "title": "b"}])
+    text, source, _ = _homework("", [unsure], probs=[dict(p, skill_node="H8.02") for p in PROBS])
+    assert source == "suggested" and text.startswith("Gợi ý luyện thêm: dạng bài về ") and "Thalès" not in text
+
+
+def test_nothing_to_suggest_from_keeps_the_plain_sentence():
+    assert _homework("", [], probs=[]) == ("Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần.", None, [])
 
 
 # --- round 4: statuses, a second piece of evidence, tutor errors shown only when sure and not self-corrected

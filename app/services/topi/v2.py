@@ -15,7 +15,7 @@ from .checker import check_homework, quote_in_segment
 from .evidence import chunks
 from .llm import generate_json
 from .minutes import tidy
-from .report import has_ids, shorten, strip_ids
+from .report import NO_HW, has_ids, shorten, strip_ids
 
 VERSION = "topi-v2.0-r12e"
 STATUSES = {"slip", "reactivation", "learning_new", "candidate_misconception"}
@@ -591,7 +591,8 @@ Output ONE JSON object:
  "check": [{"say": "Hỏi: …", "problem": "SymPy expression or equation", "answer": "SymPy", "skill": ""}]}
 
 Rules:
-- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: only the given homework tasks, with a deadline only if one is given (say nothing about a missing deadline); if no homework, write exactly "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần." notes: one thing done well (best: how the child learns, for example asks about what they do not understand; not a formula they have drilled), then "Con cần luyện thêm phần …" with the NAME of the focus topic as a parent knows it from the school book (for example "hằng đẳng thức", "phân tích đa thức thành nhân tử") and at most one plain reason ("con còn hay nhầm dấu"). A parent cannot follow a worked step: no numbers, letters, formulas or steps of an exercise (wrong: "con đổi x cộng ba thành x cộng một phẩy năm"). With no focus, or a focus that has "skill_unsure": only what was done well, no topic to practise (nobody knows yet which one it is). The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
+- zalo fields: 1–2 full sentences, 100–160 characters each. content: what the lesson covered (from the problem topics). homework: see HOMEWORK below. notes: one thing done well (best: how the child learns, for example asks about what they do not understand; not a formula they have drilled), then "Con cần luyện thêm phần …" with the NAME of the focus topic as a parent knows it from the school book (for example "hằng đẳng thức", "phân tích đa thức thành nhân tử") and at most one plain reason ("con còn hay nhầm dấu"). A parent cannot follow a worked step: no numbers, letters, formulas or steps of an exercise (wrong: "con đổi x cộng ba thành x cộng một phẩy năm"). With no focus, or a focus that has "skill_unsure": only what was done well, no topic to practise (nobody knows yet which one it is). The reader is the PARENT: the child is "con", the tutor is "gia sư", never "bạn" or "em".
+- HOMEWORK (zalo.homework). When "homework" lists tasks the tutor set: only those tasks, with a deadline only if one is given (say nothing about a missing deadline); if no task says WHICH exercises (only "làm bài tập"), write "Gia sư đã giao bài về nhà; nên ưu tiên " and then the kinds, chosen as for an empty list. When "homework" is empty: the recording holds no homework, so suggest WHICH KINDS of exercises to practise at home; the tutor keeps or changes them. 1 or 2 kinds, 60–150 characters: the first for "focus", the second for "other_gaps" (else for "to_check", else the kind of exercise done most in this lesson, from "topics"). Name a kind as the school book does ("dạng bài tìm x trong phân thức", "dạng chứng minh đường trung bình của tam giác") and add in plain words what the child should watch for, from its "mistake" ("nhớ nêu đủ hai trung điểm"). What you tell the child to do must be correct maths on its own: state the right rule or step, never the wrong one turned round (the pupil wrote the product of two powers with one exponent: "nhớ cộng các số mũ", not "nhớ giữ số mũ"); not sure of the right step: name the kind only. Start with "dạng" or "các dạng", small letter. A focus with "skill_unsure": no kind for it, use the topics of the lesson. Never say that the tutor set it, never a ready-made exercise, a number of exercises, an exercise number, a page, a book, a file, a day or a deadline: nobody said one. No numbers, letters or formulas.
 - tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. The two must help with two DIFFERENT things, at two different moments. try_next.text works on "focus" (or, without one, the first of "other_gaps"), at one of its "tutor_segs": a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". When "focus" has "skill_unsure" (two possible causes), the question must tell the two apart: after the pupil's answer the tutor knows which one it is; then "Câu này cho bạn biết em vướng ở " + the two causes in plain words. talk_more.text works on the NEXT gap, the first of "other_gaps" that try_next did not take, at one of its "tutor_segs"; the question is asked in the way of one teaching skill this lesson showed little of, another than did_well's (its code in "skill"), and then what the pupil gains. Only when there is no second gap: a question that grows that teaching skill on another topic of the lesson than try_next's.
 - Never write a segment number ("đoạn 14"): the app shows the time itself.
 - In tips write formulas with real superscripts and signs: a² − b², (a − b)³. No "^", no "*".
@@ -609,6 +610,42 @@ A4 · Em tự tóm tắt cuối buổi · the pupil says what was learned · tó
 D1 · Hiểu bản chất trước công thức · explains why a rule holds before drilling it · em hiểu thì tự dựng lại được công thức khi gặp dạng mới
 E1 · Dạy em tự kiểm tra bài · prompts the pupil to check by substituting or to plan steps · tự kiểm tra giúp em giảm lỗi sơ ý
 - check: exactly 2 NEW short problems for the focus misunderstanding, then exactly 1 for each "to_check" skill (seen once today: the tutor checks at the next lesson's opening whether it is a gap), with answers, in SymPy syntax (* for times, ** for power); each item also has "skill": the skill it checks. [] if there is no focus and nothing to check."""
+
+
+# Homework nobody set in the recording (decision 2026-12-16): Topi suggests the kinds of exercises. The words "Gợi ý luyện
+# thêm" are put in by code, so a suggestion is never read as homework the tutor gave.
+SUGGEST = "Gợi ý luyện thêm: "
+_COUNT = r"(?:\d+|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)"
+_INVENTED = re.compile(rf"\d|\b{_COUNT}(?: (?:đến|tới|hoặc) {_COUNT})? (?:bài|câu)\b|\b(?:trang|phiếu|nộp|file|tệp)\b|\bhạn (?:nộp|chót|là)\b"
+                       r"|\b(?:vào|trước|đến|tới|tối|sáng|chiều) (?:thứ (?:hai|ba|tư|năm|sáu|bảy)|chủ nhật)\b|\bngày mai\b|\bbuổi sau\b"
+                       r"|\b(?:gia sư|thầy|cô|bạn|anh|chị) (?:đã |có )?(?:giao|dặn)\b", re.I)
+
+
+def short_name(title: str) -> str:
+    """A skill name without its bracketed detail, first letter small unless it is a formula or a name."""
+    s = re.split(r"\s*[(:;]", title.strip(), maxsplit=1)[0] or title.strip()
+    return s[:1].lower() + s[1:]
+
+
+def suggest_homework(text: str, gaps: list[dict], problems: list[dict], dropped: list) -> str:
+    """The suggestion as the report shows it, "" when the lesson gives nothing to suggest from. A text that names what
+    nobody said (an exercise number, a count, a page, a deadline) is replaced by one made from the skills' names."""
+    text = re.sub(r"^\s*(?:gợi ý(?: luyện thêm)?|luyện thêm|con nên luyện(?: thêm)?)\s*[:,]?\s*", "", text or "", flags=re.I).strip()
+    if text and (text == NO_HW or "chưa ghi nhận" in text):
+        text = ""
+    if text and _INVENTED.search(text):
+        dropped.append({"step": "S4", "label": "zalo.homework", "reason": "suggestion_names_what_nobody_said"})
+        text = ""
+    if not text:
+        names = [short_name(g["title"]) for g in gaps if not g.get("names") and g["role"] in ("focus", "next")][:2]
+        if not names:
+            known = skill_map.by_id()
+            nodes = [p.get("skill_node") for p in problems if p.get("phase") in ("practise", "teach", "review")]
+            names = [short_name(known[n]["name_vi"]) for n in sorted({n for n in nodes if n in known}, key=lambda n: (-nodes.count(n), n))[:1]]
+        if not names:
+            return ""
+        text = "dạng bài về " + " và ".join(names)
+    return shorten(SUGGEST + text[:1].lower() + text[1:])
 
 
 async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth: dict, chains: dict,
@@ -663,8 +700,11 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
             dropped.append({"step": "S4", "label": f"tips.{k}", "reason": "seg_not_a_candidate_moment"})
     z = out.get("zalo") or {}
     zalo = {k: shorten(clean(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
+    source = "heard" if homework else None
     if not homework:
-        zalo["homework"] = "Bản ghi chưa ghi nhận bài tập về nhà; phụ huynh hỏi gia sư nếu cần."
+        zalo["homework"] = suggest_homework(zalo["homework"], shown, [p for p in problems if p.get("phase") != "off_topic"], dropped)
+        source = "suggested" if zalo["homework"] else None
+        zalo["homework"] = zalo["homework"] or NO_HW
     check = []
     for c in out.get("check") or []:
         if not str(c.get("say") or "").strip():
@@ -677,7 +717,7 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
         # of five lessons had no check question (round 8). Keep them, marked unchecked, for the tutor to read.
         check.append(dict(c, checked=bool(ok)))
     check = check[:2 + MAX_CHECKS]
-    return {"zalo": zalo, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
+    return {"zalo": zalo, "homework_source": source, "tips": tips, "check": check, "ids_left": any(has_ids(v) for v in zalo.values())}, dropped
 
 
 def _secs(t) -> float:
@@ -804,4 +844,4 @@ async def run(client, segments: list[dict], grade: Optional[int], *, model: str,
             "plan": {"gaps": [g for g in gaps if g["role"] != "watch"], "watch": [g for g in gaps if g["role"] == "watch"],
                      "check": written["check"]},
             "tutor_errors": terr, "habits": synth.get("habits"), "slips": synth.get("slips"),
-            "report": {"zalo": written["zalo"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}, segments)
+            "report": {"zalo": written["zalo"], "homework_source": written["homework_source"]}, "tips": written["tips"], "dropped": d1 + d2 + d3 + d4}, segments)
