@@ -1,6 +1,9 @@
 import os
+import shutil
+import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 import pytest
@@ -22,8 +25,9 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "WORK", tmp_path / "jobs")
     seen = {}
 
-    async def fake_fetch(url, dest):
-        dest.write_bytes(b"x")
+    async def fake_fetch(url, dest, limit):
+        seen.setdefault("fetched", []).append((url, limit))
+        dest.write_bytes(b"x" * 10)
 
     def fake_run(audio, work, sample, speakers):
         seen.update(audio=audio, sample=sample, speakers=speakers, existed=audio.exists())
@@ -104,3 +108,81 @@ def test_error_hides_link_signature(client, monkeypatch):
     jid = client.post("/jobs", json=BODY, headers=H).json()["job_id"]
     r = wait(client, jid)
     assert "secret" not in r["error"] and "https://h.test/a.m4a?…" in r["error"]
+
+
+URLS = [f"https://example.test/part-{i}.m4a?X-Amz-Signature=secret{i}" for i in (9, 10, 11)]
+
+
+def test_several_files_are_one_lesson_joined_in_the_order_given(client, monkeypatch, tmp_path):
+    joined = {}
+
+    def fake_join(files, work):
+        joined["names"] = [f.name for f in files]
+        work.mkdir()
+        out = work / "lesson.wav"
+        out.write_bytes(b"joined")
+        return out
+
+    monkeypatch.setattr(runner, "join", fake_join)
+    r = client.post("/jobs", json={"lesson_id": "L1", "audio_urls": URLS}, headers=H)
+    assert r.status_code == 202
+    jid = r.json()["job_id"]
+    assert wait(client, jid)["status"] == "done"
+    assert [u for u, _ in client.seen["fetched"]] == URLS
+    assert [n for _, n in client.seen["fetched"]] == [service.MAX_BYTES - 10 * i for i in range(3)]  # one shared limit
+    assert joined["names"] == ["audio-0000", "audio-0001", "audio-0002"]
+    assert client.seen["audio"].name == "lesson.wav" and client.seen["existed"]
+    assert not (tmp_path / "jobs" / jid).exists()
+    assert "secret" not in str(service.jobs[jid])  # no presigned link is kept
+
+
+def test_one_file_in_the_list_is_not_joined(client, monkeypatch):
+    monkeypatch.setattr(runner, "join", lambda *a: pytest.fail("joined"))
+    jid = client.post("/jobs", json={"lesson_id": "L1", "audio_urls": URLS[:1]}, headers=H).json()["job_id"]
+    assert wait(client, jid)["status"] == "done"
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"audio_url": URLS[0], "audio_urls": URLS}, {"audio_urls": []}, {"audio_urls": [URLS[0], "http://x/a"]},
+    {"audio_urls": ["https://x/a"] * (service.MAX_FILES + 1)},
+])
+def test_a_job_needs_one_valid_source(client, body):
+    assert client.post("/jobs", json={"lesson_id": "L1", **body}, headers=H).status_code == 422
+
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+
+
+def tone(p, hz, seconds, *codec):
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency={hz}:duration={seconds}",
+                    *codec, str(p)], check=True)
+    return p
+
+
+def crossings(samples):
+    return sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:]))
+
+
+@needs_ffmpeg
+def test_join_keeps_order_and_length_across_formats(tmp_path):
+    files = [tone(tmp_path / "a.m4a", 200, 3, "-c:a", "aac", "-ar", "16000", "-ac", "1"),
+             tone(tmp_path / "b.mp3", 800, 2, "-ar", "44100", "-ac", "2"),
+             tone(tmp_path / "c.m4a", 400, 3, "-c:a", "aac", "-ar", "16000", "-ac", "1")]
+    out = runner.join(files, tmp_path / "joined")
+    with wave.open(str(out)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
+        assert w.getnframes() / 16000 == pytest.approx(8, abs=0.3)
+        pcm = memoryview(w.readframes(w.getnframes())).cast("h")
+    # the pitch of one second inside each file: twice the frequency in zero crossings
+    for at, hz in ((1, 200), (3.6, 800), (6, 400)):
+        s = int(at * 16000)
+        assert crossings(pcm[s:s + 16000]) == pytest.approx(2 * hz, rel=0.05)
+    assert [p.name for p in (tmp_path / "joined").glob("*.wav")] == [out.name]
+
+
+@needs_ffmpeg
+def test_a_file_that_is_not_audio_fails_the_join(tmp_path):
+    bad = tmp_path / "bad"
+    bad.write_bytes(b"not audio")
+    with pytest.raises(runner.ChainError):
+        runner.join([tone(tmp_path / "a.m4a", 200, 1), bad], tmp_path / "joined")

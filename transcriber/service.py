@@ -1,8 +1,11 @@
 """Transcriber service (build plan P1): the backend posts a lesson, polls, takes the turns.
 
-    POST /jobs        {lesson_id, audio_url, voice_sample_url?, speakers?}  -> {job_id, status, position}
+    POST /jobs        {lesson_id, audio_url | audio_urls, voice_sample_url?, speakers?}  -> {job_id, status, position}
     GET  /jobs/{id}   -> {status: queued|running|done|failed, turns?, naming, unsure, qc, timing_s, error?}
     GET  /health      -> {ok, queued, running, oldest_wait_s}   (no token: for the uptime check)
+
+`audio_urls` is one lesson recorded in several files, in order: they are joined here into one audio before anything
+else, so the speakers are told apart and named once over the whole lesson, and turn times count from its start.
 
 Every call but /health needs `Authorization: Bearer $TRANSCRIBER_TOKEN`.
 One waiting line, WORKERS jobs at a time (default 1: a 1 h 41 min lesson peaks at 3.9 GB RAM on the 8 GB server,
@@ -22,10 +25,11 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import runner
 
@@ -34,17 +38,28 @@ TOKEN = os.environ.get("TRANSCRIBER_TOKEN", "")
 WORKERS = int(os.environ.get("WORKERS", "1"))
 TTL = float(os.environ.get("RESULT_TTL_H", "24")) * 3600
 WORK = Path(os.environ.get("WORK_DIR", tempfile.gettempdir())) / "transcriber-jobs"
-MAX_BYTES = int(os.environ.get("MAX_AUDIO_MB", "400")) * 1024 * 1024
+MAX_BYTES = int(os.environ.get("MAX_AUDIO_MB", "400")) * 1024 * 1024  # a whole lesson, all its files together
+MAX_FILES = 500  # the app closes a file every 5 minutes
 
 jobs: dict[str, dict] = {}
 queue: asyncio.Queue[str]  # made in lifespan, inside the running loop
 
 
+HttpsUrl = Annotated[str, Field(pattern=r"^https://")]
+
+
 class JobIn(BaseModel):
     lesson_id: str = Field(min_length=1, max_length=100)
-    audio_url: str = Field(pattern=r"^https://")
+    audio_url: HttpsUrl | None = None
+    audio_urls: list[HttpsUrl] | None = Field(default=None, min_length=1, max_length=MAX_FILES)
     voice_sample_url: str | None = Field(default=None, pattern=r"^https://")
     speakers: int = Field(default=2, ge=1, le=4)
+
+    @model_validator(mode="after")
+    def one_source(self) -> JobIn:
+        if (self.audio_url is None) == (self.audio_urls is None):
+            raise ValueError("send audio_url or audio_urls, not both")
+        return self
 
 
 def auth(authorization: str = Header(default="")) -> None:
@@ -54,7 +69,8 @@ def auth(authorization: str = Header(default="")) -> None:
         raise HTTPException(401, "bad token")
 
 
-async def fetch(url: str, dest: Path) -> None:
+async def fetch(url: str, dest: Path, limit: int) -> None:
+    """Download to `dest`; more than `limit` bytes is refused."""
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=300), follow_redirects=True) as c:
         async with c.stream("GET", url) as r:
             r.raise_for_status()
@@ -62,9 +78,23 @@ async def fetch(url: str, dest: Path) -> None:
             with open(dest, "wb") as f:
                 async for chunk in r.aiter_bytes(1 << 20):
                     n += len(chunk)
-                    if n > MAX_BYTES:
+                    if n > limit:
                         raise ValueError(f"audio over {MAX_BYTES >> 20} MB")
                     f.write(chunk)
+
+
+async def fetch_lesson(req: dict, d: Path) -> Path:
+    """The lesson as one audio file: the one link's file as it is, or several joined in the order given."""
+    urls = req.get("audio_urls") or [req["audio_url"]]
+    files, left = [], MAX_BYTES
+    for i, url in enumerate(urls):
+        f = d / f"audio-{i:04d}"
+        await fetch(url, f, left)
+        left -= f.stat().st_size
+        files.append(f)
+    if len(files) == 1:
+        return files[0]
+    return await asyncio.to_thread(runner.join, files, d / "joined")
 
 
 async def work_one(jid: str) -> None:
@@ -73,12 +103,11 @@ async def work_one(jid: str) -> None:
     d = WORK / jid
     try:
         d.mkdir(parents=True, exist_ok=True)
-        audio = d / "audio"
-        await fetch(j["req"]["audio_url"], audio)
+        audio = await fetch_lesson(j["req"], d)
         sample = None
         if j["req"].get("voice_sample_url"):
             sample = d / "sample"
-            await fetch(j["req"]["voice_sample_url"], sample)
+            await fetch(j["req"]["voice_sample_url"], sample, MAX_BYTES)
         res = await asyncio.to_thread(runner.run, audio, d / "out", sample, j["req"]["speakers"])
         j.update(status="done", **res)
         log.info("transcriber job %s lesson %s done: %d turns, %s", jid, j["req"]["lesson_id"], len(res["turns"]),
@@ -91,6 +120,7 @@ async def work_one(jid: str) -> None:
     finally:
         j["finished"] = time.time()
         j["req"].pop("audio_url", None)  # presigned links are not kept
+        j["req"].pop("audio_urls", None)
         j["req"].pop("voice_sample_url", None)
         shutil.rmtree(d, ignore_errors=True)
 

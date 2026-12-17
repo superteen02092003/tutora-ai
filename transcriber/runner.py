@@ -109,6 +109,26 @@ def most_talk(turns: list[tuple[float, float, str]]) -> dict:
             "speakers": [{"start": s, "end": e, "speaker": "GS" if k == tut else "HS"} for s, e, k in turns]}
 
 
+def join(files: list[Path], work: Path) -> Path:
+    """One lesson's files, in order, as one 16 kHz mono WAV. Each is decoded by itself first, so a file with another
+    codec, rate or channel count (an imported recording) joins like the rest; the WAVs are then appended. The decoded
+    files are removed as soon as they are joined: an hour is 115 MB."""
+    work.mkdir(parents=True, exist_ok=True)
+    wavs = []
+    for i, f in enumerate(files):
+        wav = work / f"{i:04d}.wav"
+        _run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(f), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+              str(wav)], work / "join.log")
+        wavs.append(wav)
+    (work / "list.txt").write_text("".join(f"file '{w.name}'\n" for w in wavs), encoding="utf-8")
+    out = work / "lesson-joined.wav"
+    _run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(work / "list.txt"),
+          "-c", "copy", str(out)], work / "join.log")
+    for w in wavs:
+        w.unlink()
+    return out
+
+
 def run(audio: Path, work: Path, sample: Path | None = None, speakers: int = 2) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     timing: dict[str, int] = {}
