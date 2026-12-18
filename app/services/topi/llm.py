@@ -5,8 +5,10 @@ làm mặc định ngày 2026-11-11 sau so sánh 3 lần chạy trên 8 buổi (
 model-comparison-2026-11-11.md): rẻ hơn ~6 lần, trích dẫn sát transcript hơn, kế
 hoạch ổn định hơn Gemini 3.5 Flash-Lite thinking high.
 """
+import asyncio
 import json
 import logging
+import random
 import re
 import time
 from types import SimpleNamespace
@@ -33,13 +35,66 @@ def is_openai(model: str) -> bool:
     return model.startswith("gpt-")
 
 
-async def _openai_call(*, model: str, system: str, prompt: str, max_output_tokens: int) -> tuple[str, Any]:
+_FLEX_TIMEOUT = httpx.Timeout(900.0, connect=10.0)  # flex answers slowly; OpenAI's guide uses 15 minutes
+
+
+def service_tier(feature: str, model: str) -> str | None:
+    """Flex (half price, slower, sometimes full) only for the lesson analysis of /topi/run-v2 (features topi2_*),
+    which runs in the background. Never for chat or Topi v1, which a person or the live app waits on.
+    Measured 2026-12-18: price halved (developers.openai.com/api/docs/pricing); a trivial call took about 10 s instead of 1 s."""
+    tier = getattr(get_settings(), "topi_v2_service_tier", "") or ""
+    return tier if tier != "default" and feature.startswith("topi2_") and is_openai(model) else None
+
+
+async def _post(body: dict, key: str, timeout: httpx.Timeout):
+    async with httpx.AsyncClient(timeout=timeout) as http:
+        return await http.post(_OPENAI_URL, json=body, headers={"Authorization": f"Bearer {key}"})
+
+
+def _retry_after(r, attempt: int) -> float:
+    """OpenAI's flex guide: retry-after-ms, then Retry-After, else exponential backoff with jitter."""
+    h = getattr(r, "headers", None) or {}
+    try:
+        if h.get("retry-after-ms"):
+            return float(h["retry-after-ms"]) / 1000
+        if h.get("retry-after"):
+            return float(h["retry-after"])
+    except ValueError:
+        pass
+    return min(60.0, 2.0 ** attempt) + random.uniform(0, 1)
+
+
+async def _flex(body: dict, key: str):
+    """One request on flex, retried while flex has no room (429, which is not billed) for up to
+    topi_flex_max_wait_seconds. None when flex stays full or the request times out: the caller then decides
+    whether to pay the standard price (topi_flex_fallback)."""
+    budget = getattr(get_settings(), "topi_flex_max_wait_seconds", 300)
+    t0 = time.monotonic()
+    for attempt in range(20):
+        try:
+            r = await _post(dict(body, service_tier="flex"), key, _FLEX_TIMEOUT)
+        except httpx.TimeoutException:
+            logger.warning("topi: flex quá giờ, không đợi nữa")
+            return None
+        if r.status_code != 429:
+            return r
+        wait = _retry_after(r, attempt)
+        if time.monotonic() - t0 + wait > budget:
+            return None
+        await asyncio.sleep(wait)
+    return None
+
+
+async def _openai_call(*, model: str, system: str, prompt: str, max_output_tokens: int,
+                       tier: str | None = None) -> tuple[str, Any]:
     """Một lời gọi Chat Completions. Trả (text, response giả dạng Gemini cho telemetry).
 
     Không gửi temperature: gpt-6-luna chỉ nhận mặc định. Không đặt reasoning_effort:
-    mức mặc định (medium) tốt bằng high trong so sánh, rẻ và nhanh hơn ~2 lần.
+    mức mặc định (medium) tốt bằng high trong so sánh, rẻ và nhanh hơn ~2 lần (low: chất lượng giảm, đo 2026-12-18).
+    tier "flex": nửa giá; khi flex hết chỗ quá lâu thì gọi giá thường nếu topi_flex_fallback, không thì báo lỗi.
     """
-    key = get_settings().openai_api_key
+    s = get_settings()
+    key = s.openai_api_key
     if not key:
         raise RuntimeError("OPENAI_API_KEY chưa đặt — Topi cần key khi model là gpt-*")
     body = {
@@ -50,8 +105,13 @@ async def _openai_call(*, model: str, system: str, prompt: str, max_output_token
         "response_format": {"type": "json_object"},
         "max_completion_tokens": max_output_tokens,
     }
-    async with httpx.AsyncClient(timeout=_OPENAI_TIMEOUT) as http:
-        r = await http.post(_OPENAI_URL, json=body, headers={"Authorization": f"Bearer {key}"})
+    r = await _flex(body, key) if tier == "flex" else None
+    if tier == "flex" and r is None:
+        if not getattr(s, "topi_flex_fallback", True):
+            raise RuntimeError("OpenAI flex hết chỗ quá lâu và topi_flex_fallback tắt")
+        logger.warning("topi: flex hết chỗ, gọi giá thường")
+    if r is None:
+        r = await _post(body, key, _OPENAI_TIMEOUT)
     if r.status_code >= 400:
         raise RuntimeError(f"OpenAI HTTP {r.status_code}: {r.text[:300]}")
     data = r.json()
@@ -66,7 +126,8 @@ async def _openai_call(*, model: str, system: str, prompt: str, max_output_token
         total_token_count=usage.get("total_tokens", 0),
     )
     text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    return text, SimpleNamespace(usage_metadata=meta)
+    # the tier OpenAI actually served, so telemetry prices it right
+    return text, SimpleNamespace(usage_metadata=meta, service_tier=data.get("service_tier"))
 
 
 async def generate_json(client, *, model: str, feature: str, system: str, prompt: str,
@@ -77,7 +138,9 @@ async def generate_json(client, *, model: str, feature: str, system: str, prompt
         with track(feature, model) as t:
             if is_openai(model):
                 text, resp = await _openai_call(model=model, system=system, prompt=prompt,
-                                                max_output_tokens=max_output_tokens)
+                                                max_output_tokens=max_output_tokens, tier=service_tier(feature, model))
+                if getattr(resp, "service_tier", None) == "flex":
+                    t.set_model(f"{model}:flex")  # priced at the flex rate
                 t.done(resp)
             else:
                 level = get_settings().topi_thinking_level

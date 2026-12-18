@@ -21,8 +21,10 @@ _PRICES: dict[str, tuple[float, float, float]] = {
     "gemini-2.5-flash": (0.30, 2.50, 0.03),
     "gemini-2.5-flash-lite": (0.10, 0.40, 0.01),
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
-    # OpenAI (Topi). Giá theo trang tổng hợp, CHƯA đối chiếu trang giá OpenAI (2026-11-11).
+    # OpenAI (Topi). Đối chiếu developers.openai.com/api/docs/pricing ngày 2026-12-18 (bảng Standard và Flex).
     "gpt-6-luna": (0.10, 0.50, 0.01),
+    # Flex: nửa giá, chậm hơn; Topi v2 dùng (llm.service_tier). Tên ":flex" do llm đặt khi OpenAI trả service_tier flex.
+    "gpt-6-luna:flex": (0.05, 0.25, 0.005),
     # Embedding chỉ có chiều input.
     "gemini-embedding-2": (0.15, 0.0, 0.0),
     "gemini-embedding-001": (0.15, 0.0, 0.0),

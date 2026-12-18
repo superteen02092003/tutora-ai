@@ -105,3 +105,81 @@ def test_gemini_model_uses_client_with_thinking_level(monkeypatch):
     assert seen["model"] == "gemini-3.5-flash-lite"
     assert seen["config"].temperature == 0.3
     assert seen["config"].thinking_config.thinking_level.value.lower() == "high"
+
+
+def _flex_settings(monkeypatch, **kw):
+    s = dict(openai_api_key="sk-test", topi_thinking_level="high", topi_v2_service_tier="flex",
+             topi_flex_max_wait_seconds=300, topi_flex_fallback=True)
+    s.update(kw)
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(**s))
+    slept = []
+
+    async def _sleep(x):
+        slept.append(x)
+    monkeypatch.setattr(llm.asyncio, "sleep", _sleep)
+    return slept
+
+
+def _flex_payload(content: str, tier: str) -> dict:
+    return dict(_openai_payload(content), service_tier=tier)
+
+
+def _run_v2(**kw):
+    return asyncio.run(llm.generate_json(None, feature="topi2_lean_chain", system="Hệ thống", prompt="dữ liệu", **kw))
+
+
+def test_lesson_analysis_goes_on_flex_and_is_priced_at_the_flex_rate(monkeypatch):
+    sent: list = []
+    recorded = _patch(monkeypatch, [_FakeResp(200, _flex_payload('{"ok": 1}', "flex"))], sent)
+    _flex_settings(monkeypatch)
+    assert _run_v2(model="gpt-6-luna") == {"ok": 1}
+    assert sent[0]["json"]["service_tier"] == "flex"
+    assert recorded[0].model == "gpt-6-luna:flex"
+    from app.services.telemetry.pricing import estimate_cost_usd
+    assert estimate_cost_usd("gpt-6-luna:flex", 1_000_000, 0) == 0.05
+    assert estimate_cost_usd("gpt-6-luna", 1_000_000, 0) == 0.10
+
+
+def test_chat_and_topi_v1_never_go_on_flex(monkeypatch):
+    sent: list = []
+    recorded = _patch(monkeypatch, [_FakeResp(200, _openai_payload('{"ok": 1}'))], sent)
+    _flex_settings(monkeypatch)
+    assert _run(model="gpt-6-luna") == {"ok": 1}  # feature topi_test
+    assert "service_tier" not in sent[0]["json"]
+    assert recorded[0].model == "gpt-6-luna"
+
+
+def test_flex_full_is_retried_after_the_delay_openai_asks(monkeypatch):
+    sent: list = []
+    full = _FakeResp(429, {"error": {"code": "flex_unavailable"}})
+    full.headers = {"retry-after-ms": "1500"}
+    _patch(monkeypatch, [full, _FakeResp(200, _flex_payload('{"ok": 2}', "flex"))], sent)
+    slept = _flex_settings(monkeypatch)
+    assert _run_v2(model="gpt-6-luna") == {"ok": 2}
+    assert slept == [1.5]
+    assert [x["json"].get("service_tier") for x in sent] == ["flex", "flex"]
+
+
+def test_flex_full_too_long_falls_back_to_the_standard_price(monkeypatch):
+    sent: list = []
+    recorded = _patch(monkeypatch, [_FakeResp(429, {"error": {"code": "flex_unavailable"}}),
+                                    _FakeResp(200, _flex_payload('{"ok": 3}', "default"))], sent)
+    _flex_settings(monkeypatch, topi_flex_max_wait_seconds=0)
+    assert _run_v2(model="gpt-6-luna") == {"ok": 3}
+    assert [x["json"].get("service_tier") for x in sent] == ["flex", None]
+    assert recorded[0].model == "gpt-6-luna"
+
+
+def test_flex_full_without_fallback_raises(monkeypatch):
+    _patch(monkeypatch, [_FakeResp(429, {"error": {"code": "flex_unavailable"}})], [])
+    _flex_settings(monkeypatch, topi_flex_max_wait_seconds=0, topi_flex_fallback=False)
+    with pytest.raises(RuntimeError, match="flex"):
+        _run_v2(model="gpt-6-luna")
+
+
+def test_default_tier_setting_turns_flex_off(monkeypatch):
+    sent: list = []
+    _patch(monkeypatch, [_FakeResp(200, _openai_payload('{"ok": 4}'))], sent)
+    _flex_settings(monkeypatch, topi_v2_service_tier="default")
+    assert _run_v2(model="gpt-6-luna") == {"ok": 4}
+    assert "service_tier" not in sent[0]["json"]

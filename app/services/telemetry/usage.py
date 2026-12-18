@@ -209,6 +209,10 @@ class _Tracker:
         self._record: Optional[UsageRecord] = None
         self._emitted = False
 
+    def set_model(self, model: str) -> None:
+        """The model name the call is priced and logged under, e.g. 'gpt-6-luna:flex' when OpenAI served it on flex."""
+        self._model = model
+
     def done(self, response: Any) -> Any:
         """Ghi nhận response thành công. Trả lại chính response cho tiện gọi chuỗi."""
         self._record = extract_usage(response, self._feature, self._model)
