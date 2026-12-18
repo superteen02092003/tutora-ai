@@ -199,7 +199,13 @@ async def run_voted(client, segments: list[dict], grade: Optional[int], *, model
     error fits three skills, 19% and 22%. A run that fails is tried once
     more, then left out (plan.runs says how many were made); with one left, it stands alone."""
     if n <= 1:
-        return await run(client, segments, grade, model=model, llm=llm)
+        try:
+            a = await _analyse(client, segments, grade, model, llm)
+        except Exception as e:  # noqa: BLE001
+            # One more try, as a failed run of a vote gets: a lost connection on one of ~30 calls must not cost the lesson.
+            logger.warning("topi v2: lần đọc thất bại (%s), thử lại một lần", type(e).__name__)
+            a = await _analyse(client, segments, grade, model, llm)
+        return await _finish(a, segments, model, llm)
     got = await asyncio.gather(*(_analyse(client, segments, grade, model, llm) for _ in range(n)), return_exceptions=True)
     runs = [x for x in got if isinstance(x, dict)]
     for _ in range(n - len(runs)):

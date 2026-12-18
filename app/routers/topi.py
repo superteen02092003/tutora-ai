@@ -4,6 +4,7 @@ Server-to-server qua X-API-Key (middleware chung). Hợp đồng:
 toptutor-main/60-output/specs/topi-api-contract.md
 """
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -57,13 +58,15 @@ async def run_v2(body: TopiRunV2Request, gemini=Depends(get_gemini_client)) -> d
     segs = [x.model_dump() for x in body.transcript.segments]
     if not segs:
         raise HTTPException(status_code=400, detail="Transcript không có đoạn nào")
+    s = get_settings()
     token = llm.REQUEST_TIER.set(body.service_tier)
+    until = llm.FLEX_UNTIL.set(time.monotonic() + getattr(s, "topi_flex_request_budget_seconds", 1200))
     try:
-        s = get_settings()
         out = await v2_lean.run_voted(gemini, segs, body.grade, model=s.topi_v2_model, n=body.runs or s.topi_v2_runs)
     except Exception as e:
         logger.exception("topi/run-v2 thất bại (lesson=%s)", body.lesson_id)
         raise HTTPException(status_code=502, detail=f"Topi v2 thất bại: {e}")
     finally:
         llm.REQUEST_TIER.reset(token)
+        llm.FLEX_UNTIL.reset(until)
     return {"lesson_id": body.lesson_id, **out}

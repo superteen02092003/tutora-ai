@@ -117,6 +117,7 @@ def _flex_settings(monkeypatch, **kw):
     async def _sleep(x):
         slept.append(x)
     monkeypatch.setattr(llm.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(llm.random, "uniform", lambda a, b: 0.0)
     return slept
 
 
@@ -182,4 +183,29 @@ def test_default_tier_setting_turns_flex_off(monkeypatch):
     _patch(monkeypatch, [_FakeResp(200, _openai_payload('{"ok": 4}'))], sent)
     _flex_settings(monkeypatch, topi_v2_service_tier="default")
     assert _run_v2(model="gpt-6-luna") == {"ok": 4}
+    assert "service_tier" not in sent[0]["json"]
+
+
+def test_short_retry_hints_do_not_use_up_the_wait(monkeypatch):
+    sent: list = []
+    hint = []
+    for _ in range(3):
+        r = _FakeResp(429, {"error": {"code": "flex_unavailable"}})
+        r.headers = {"retry-after-ms": "0"}
+        hint.append(r)
+    _patch(monkeypatch, hint + [_FakeResp(200, _flex_payload('{"ok": 5}', "flex"))], sent)
+    slept = _flex_settings(monkeypatch)
+    assert _run_v2(model="gpt-6-luna") == {"ok": 5}
+    assert slept == [1.0, 2.0, 4.0]  # the backoff, not the 0 ms hint
+
+
+def test_past_the_request_budget_the_rest_goes_at_the_standard_price(monkeypatch):
+    sent: list = []
+    _patch(monkeypatch, [_FakeResp(200, _openai_payload('{"ok": 6}'))], sent)
+    _flex_settings(monkeypatch)
+
+    async def go():
+        llm.FLEX_UNTIL.set(llm.time.monotonic() - 1)
+        return await llm.generate_json(None, feature="topi2_synth", system="s", prompt="p", model="gpt-6-luna")
+    assert asyncio.run(go()) == {"ok": 6}
     assert "service_tier" not in sent[0]["json"]

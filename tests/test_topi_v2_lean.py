@@ -1,6 +1,8 @@
 """Topi v2 lean (round 12): one call for several problems, the same code checks as v2."""
 import asyncio
 
+import pytest
+
 from app.services.topi import v2_lean
 from test_topi_v2 import SEGS, fake
 
@@ -147,3 +149,11 @@ def test_a_lost_run_is_tried_again_and_a_short_vote_says_so(monkeypatch):
     assert out["plan"]["runs"] == {"read": 3, "asked": 3}
     out, _ = _voted(monkeypatch, [RuntimeError(), RuntimeError(), _analysis(ok), RuntimeError(), RuntimeError()])
     assert out["plan"]["runs"] == {"read": 1, "asked": 3}
+
+
+def test_one_run_is_tried_again_once_when_it_fails(monkeypatch):
+    out, wrote = _voted(monkeypatch, [RuntimeError("connection reset"), _analysis([("H8.03", "focus", 1)])], n=1)
+    assert out["plan"]["gaps"][0]["node"] == "H8.03" and "votes" not in out
+    assert sorted(f for f, _ in wrote) == ["topi2_minutes", "topi2_write"]
+    with pytest.raises(RuntimeError):
+        _voted(monkeypatch, [RuntimeError("a"), RuntimeError("b")], n=1)

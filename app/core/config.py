@@ -33,7 +33,9 @@ class Settings(BaseSettings):
     # "flex" = nửa giá, chậm hơn (buổi 2 giờ tới ~15 phút khi 5 buổi chạy cùng lúc); chỉ cho topi2_*. Mặc định thường:
     # app cũ chỉ đợi 400 giây.
     topi_v2_service_tier: str = "default"
-    topi_flex_max_wait_seconds: int = 300  # flex hết chỗ (429) quá lâu thì thôi đợi
+    topi_flex_max_wait_seconds: int = 300  # một lời gọi: flex hết chỗ (429) quá lâu thì thôi đợi
+    # cả buổi: quá 20 phút thì các lời gọi còn lại đi giá thường, để xong trước khi bên gọi thôi đợi (backend mới: 40 phút)
+    topi_flex_request_budget_seconds: int = 1200
     topi_flex_fallback: bool = True  # rồi gọi giá thường; False = báo lỗi để chạy lại sau
     topi_v2_model: str = "gpt-6-luna"  # /topi/run-v2 (bản r12e, một bài mỗi lần gọi: TOPI_LEAN_WINDOW=1)
     topi_chat_model: str = "gpt-6-luna"
