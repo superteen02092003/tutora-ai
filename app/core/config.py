@@ -25,11 +25,14 @@ class Settings(BaseSettings):
     topi_evidence_model: str = "gpt-6-luna"
     topi_write_model: str = "gpt-6-luna"
     # /topi/run-v2: phân tích mấy lần; với 2-3 lần, lỗ hổng phải có ở ít nhất 2 lần. 1 = không bỏ phiếu.
-    # 1 từ 2026-12-18 (Khanh: một lần, dưới 5 cent một buổi): so với một bản bỏ phiếu 3 lần ĐỘC LẬP, một lần chọn cùng
-    # lỗ hổng chính 74% (3 lần: 70%) trên 5 buổi đã dùng để chỉnh, 83% (3 lần: 77%) trên 3 buổi chưa dùng; độ đúng của
-    # lỗ hổng hiện ra 0.67 (3 lần 0.70), nhưng tìm ít lỗ hổng phụ hơn (0.56 so với 0.70) trên 5 buổi đã chỉnh.
-    topi_v2_runs: int = 1
-    topi_v2_service_tier: str = "flex"  # "flex" = nửa giá, chậm hơn (chỉ topi2_*); "default" = giá thường
+    # Mặc định cho bên gọi không nói gì (app cũ, đặt Topi__TimeoutSeconds=400). Backend mới gửi runs=1 và
+    # service_tier="flex" trong yêu cầu (Khanh 2026-12-18: một lần, dưới 5 cent một buổi). Đo 2026-12-18, so với một
+    # bản bỏ phiếu 3 lần ĐỘC LẬP: một lần chọn cùng lỗ hổng chính 74% (3 lần: 70%) trên 5 buổi đã dùng để chỉnh, 83%
+    # (3 lần: 77%) trên 3 buổi chưa dùng; độ đúng 0.67 (3 lần 0.70) nhưng tìm ít lỗ hổng phụ hơn (0.56 so với 0.70).
+    topi_v2_runs: int = 3
+    # "flex" = nửa giá, chậm hơn (buổi 2 giờ tới ~15 phút khi 5 buổi chạy cùng lúc); chỉ cho topi2_*. Mặc định thường:
+    # app cũ chỉ đợi 400 giây.
+    topi_v2_service_tier: str = "default"
     topi_flex_max_wait_seconds: int = 300  # flex hết chỗ (429) quá lâu thì thôi đợi
     topi_flex_fallback: bool = True  # rồi gọi giá thường; False = báo lỗi để chạy lại sau
     topi_v2_model: str = "gpt-6-luna"  # /topi/run-v2 (bản r12e, một bài mỗi lần gọi: TOPI_LEAN_WINDOW=1)

@@ -6,6 +6,7 @@ model-comparison-2026-11-11.md): rẻ hơn ~6 lần, trích dẫn sát transcrip
 hoạch ổn định hơn Gemini 3.5 Flash-Lite thinking high.
 """
 import asyncio
+import contextvars
 import json
 import logging
 import random
@@ -38,11 +39,15 @@ def is_openai(model: str) -> bool:
 _FLEX_TIMEOUT = httpx.Timeout(900.0, connect=10.0)  # flex answers slowly; OpenAI's guide uses 15 minutes
 
 
+# The tier the caller of /topi/run-v2 asked for (request field service_tier); None = the setting topi_v2_service_tier.
+REQUEST_TIER: contextvars.ContextVar = contextvars.ContextVar("topi_request_tier", default=None)
+
+
 def service_tier(feature: str, model: str) -> str | None:
     """Flex (half price, slower, sometimes full) only for the lesson analysis of /topi/run-v2 (features topi2_*),
     which runs in the background. Never for chat or Topi v1, which a person or the live app waits on.
     Measured 2026-12-18: price halved (developers.openai.com/api/docs/pricing); a trivial call took about 10 s instead of 1 s."""
-    tier = getattr(get_settings(), "topi_v2_service_tier", "") or ""
+    tier = REQUEST_TIER.get() or getattr(get_settings(), "topi_v2_service_tier", "") or ""
     return tier if tier != "default" and feature.startswith("topi2_") and is_openai(model) else None
 
 

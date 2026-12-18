@@ -118,7 +118,10 @@ class TopiChatResponse(BaseModel):
 
 
 class TopiRunV2Request(BaseModel):
-    """Topi v2 trên một buổi: trả nguyên kết quả v2 (map, chains, plan...) để backend lưu và chat dùng."""
+    """Topi v2 trên một buổi: trả nguyên kết quả v2 (map, chains, plan...) để backend lưu và chat dùng.
+    runs và service_tier: bên gọi chọn (không gửi = cài đặt topi_v2_runs, topi_v2_service_tier của máy chủ)."""
     lesson_id: str
     grade: Optional[int] = None
     transcript: Transcript
+    runs: Optional[int] = Field(default=None, ge=1, le=5)
+    service_tier: Optional[Literal["flex", "default"]] = None

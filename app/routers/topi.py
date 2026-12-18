@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..core.config import get_settings
 from ..core.dependencies import get_gemini_client
 from ..models.topi import TopiChatRequest, TopiChatResponse, TopiRunRequest, TopiRunResponse, TopiRunV2Request
-from ..services.topi import chat, pipeline, v2_lean
+from ..services.topi import chat, llm, pipeline, v2_lean
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +57,13 @@ async def run_v2(body: TopiRunV2Request, gemini=Depends(get_gemini_client)) -> d
     segs = [x.model_dump() for x in body.transcript.segments]
     if not segs:
         raise HTTPException(status_code=400, detail="Transcript không có đoạn nào")
+    token = llm.REQUEST_TIER.set(body.service_tier)
     try:
         s = get_settings()
-        out = await v2_lean.run_voted(gemini, segs, body.grade, model=s.topi_v2_model, n=s.topi_v2_runs)
+        out = await v2_lean.run_voted(gemini, segs, body.grade, model=s.topi_v2_model, n=body.runs or s.topi_v2_runs)
     except Exception as e:
         logger.exception("topi/run-v2 thất bại (lesson=%s)", body.lesson_id)
         raise HTTPException(status_code=502, detail=f"Topi v2 thất bại: {e}")
+    finally:
+        llm.REQUEST_TIER.reset(token)
     return {"lesson_id": body.lesson_id, **out}
