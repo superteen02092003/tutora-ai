@@ -133,6 +133,41 @@ def operation_mismatch(wrong: str, node_name: str) -> bool:
     return False
 
 
+# Decision 2026-12-18 (product owner): what Topi says the pupil does well ("Em đang làm tốt", the parent note) names
+# only what they did right ON THEIR OWN: a step or a problem solved right without help, or an own mistake found and
+# fixed. A question is never that. One that only checks what the pupil can already do ("phải không ạ?", "dấu trừ đúng
+# không ạ?") is no habit either (LH6 is "hỏi khi bí": stuck and asking for help), and no gap.
+_TAIL = r"(?:\s+(?:ạ|à|ha|hả|nhỉ|cô|thầy|anh|chị|bạn|ơi))*$"
+_CONFIRM = re.compile(r"(?:\b(?:phải|đúng)\s+(?:không|hông|ko|chưa)|\bcó phải\b.*\b(?:không|hông|ko)|\b(?:à|hả|hở|nhỉ))" + _TAIL)
+_ASKS = re.compile(r"\b(?:em|con) (?:(?:đã|tự|chủ động|biết|mạnh dạn|hay|còn|lại|có|cũng|rất) )*(?:hỏi|xác nhận|thắc mắc)\b")
+HELP_MOVES = {"hint", "correction", "gives_answer", "explains"}
+
+
+def is_confirmation(text: str) -> bool:
+    """A turn with a sentence that ends as a question checking what is already said: "… phải không ạ", "… đúng không
+    cô", "có phải … không", "… à", "… hả". "Không" alone is also the number zero ("trừ đi thì được không"), so it
+    counts only after "phải" or "đúng"."""
+    return any(_CONFIRM.search(normalise(s)) for s in re.split(r"[.?!…]+", text or ""))
+
+
+def praises_a_question(text: str) -> bool:
+    """Praise about em/con asking ("em hỏi lại về dấu", "con chủ động hỏi khi chưa hiểu"): never something done well."""
+    return bool(_ASKS.search(normalise(text)))
+
+
+def not_on_own(chain: list[dict[str, Any]], k: int) -> Optional[str]:
+    """Why pupil move k of a problem's chain is not something done right on their own; None when it is."""
+    m = chain[k]
+    if m.get("move") == "question" or is_confirmation(m.get("quote")):
+        return "a_question"
+    if m.get("correct") is not True or m.get("unclear") or m.get("independent") is False:
+        return "not_right_alone"
+    prev = chain[k - 1] if k else {}
+    if prev.get("actor") == "tutor" and prev.get("move") in HELP_MOVES:
+        return "after_help"
+    return None
+
+
 def check_evidence(evidence: dict[str, Any], segments: list[dict[str, Any]]) -> dict[str, Any]:
     """Áp kiểm tra lên toàn bộ evidence; trả evidence đã lọc kèm khối `check`."""
     out = dict(evidence)

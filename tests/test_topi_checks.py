@@ -152,3 +152,31 @@ def test_self_corrected_error_is_not_alone():
           "pupil_events": [{"type": "error", "exercise_id": "X1", "skill_node": "N7.03"}]}
     obs = levels.apply(ev, [], "2026-11-09")["observations"]
     assert obs[0]["outcome"] == "hint"
+
+
+# ---------- decision 2026-12-18: a confirmation question, and what the pupil did right on their own
+def test_a_confirmation_question_is_read_from_the_end_of_a_sentence():
+    for said in ("dấu trừ đúng không ạ?", "Phải không ạ?", "x bằng hai à cô", "có phải là trung điểm không ạ",
+                 "Em ra x bằng 2. Đúng không cô?", "em làm đúng chưa ạ", "bằng hai hả"):
+        assert checker.is_confirmation(said), said
+    for said in ("bằng a trừ b nhân a cộng b", "a trừ a thì được không", "x phải không âm", "vế phải bằng không",
+                 "à em hiểu rồi, x bằng 2", "em làm xong rồi ạ", "đúng rồi ạ", "", None):
+        assert not checker.is_confirmation(said), said
+
+
+def test_praise_of_asking_is_found_and_praise_of_a_step_is_not():
+    for text in ("Em hỏi lại về dấu.", "Con chủ động hỏi khi chưa hiểu.", "em đã xác nhận lại", "Em biết hỏi khi bí"):
+        assert checker.praises_a_question(text), text
+    for text in ("Em giải câu hỏi b đúng.", "Em tự sửa dấu trừ.", "Con trả lời đúng câu hỏi của gia sư."):
+        assert not checker.praises_a_question(text), text
+
+
+def test_not_on_own_says_why():
+    hint = {"actor": "tutor", "move": "hint"}
+    ok = {"actor": "pupil", "move": "answer", "correct": True, "quote": "x bằng ba"}
+    assert checker.not_on_own([ok], 0) is None
+    assert checker.not_on_own([{"actor": "pupil", "correct": False}, ok], 1) is None          # own mistake fixed
+    assert checker.not_on_own([hint, ok], 1) == "after_help"
+    assert checker.not_on_own([dict(ok, unclear=True)], 0) == "not_right_alone"
+    assert checker.not_on_own([dict(ok, independent=False)], 0) == "not_right_alone"
+    assert checker.not_on_own([dict(ok, quote="ba phải không ạ")], 0) == "a_question"

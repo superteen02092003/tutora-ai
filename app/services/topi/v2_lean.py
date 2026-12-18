@@ -139,7 +139,7 @@ async def _finish(a: dict, segments: list[dict], model: str, llm: LLM) -> dict:
     homework, synth, shown = a["map"]["homework_tasks"], a["synthesis"], a["plan"]["gaps"]
     (written, d4), (mins, d5) = await asyncio.gather(
         v2.s4(llm, model, probs, shown + a["plan"]["watch"], synth, a["chains"], homework, segments),
-        minutes.write(llm, model, segments, probs, shown, homework, v2._segs(segments, 0, len(segments))))
+        minutes.write(llm, model, segments, probs, shown, homework, v2._segs(segments, 0, len(segments)), a["chains"]))
     for i, g in enumerate(shown):
         g["rank"] = i + 1  # a voted gap brings the rank of its own run; the app sorts by it
         if g.get("names"):

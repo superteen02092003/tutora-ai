@@ -83,3 +83,47 @@ def test_each_gap_brings_the_tutors_turns_near_it():
 
 def test_terminal_codes_never_reach_the_app():
     assert v2.clean("Khi tính \x1b[?m-2 + 3\x1b[0m, em nhầm") == "Khi tính -2 + 3, em nhầm"
+
+
+# Decision 2026-12-18: "Em đang làm tốt" names only what em did right on their own.
+TURNS = [{"start": 0, "speaker": "tutor", "text": "a bình trừ b bình bằng gì"},
+         {"start": 8, "speaker": "student", "text": "bằng a trừ b nhân a cộng b"},      # 1 right, alone
+         {"start": 15, "speaker": "student", "text": "dấu trừ đúng không ạ?"},           # 2 only confirms
+         {"start": 20, "speaker": "tutor", "text": "nhớ là bình phương của hiệu nhé"},   # 3 hint
+         {"start": 25, "speaker": "student", "text": "a bình trừ hai ab cộng b bình"},   # 4 right after the hint
+         {"start": 30, "speaker": "student", "text": "x bằng năm"},                      # 5 wrong
+         {"start": 35, "speaker": "student", "text": "à em nhầm, x bằng một"}]           # 6 own mistake fixed
+CHAINS = {"P1": {"chain": [{"seg": i, "actor": "tutor" if i == 3 else "pupil", "quote": TURNS[i]["text"], **m} for i, m in [
+    (1, {"move": "answer", "correct": True}), (2, {"move": "question", "correct": None}), (3, {"move": "hint"}),
+    (4, {"move": "answer", "correct": True}), (5, {"move": "answer", "correct": False}), (6, {"move": "answer", "correct": True})]]}}
+STRENGTHS = [{"text": "Em tự nêu đúng a^2 - b^2.", "seg": 1, "quote": "bằng a trừ b nhân a cộng b"},
+             {"text": "Em hỏi lại về dấu.", "seg": 2, "quote": "dấu trừ"},                          # praises a question
+             {"text": "Em cẩn thận với dấu trừ.", "seg": 2, "quote": "dấu trừ đúng không"},          # rests on a confirmation
+             {"text": "Em viết đúng bình phương của hiệu.", "seg": 4, "quote": "a bình trừ hai ab"},  # right after a hint
+             {"text": "Em tìm ra x bằng năm.", "seg": 5, "quote": "x bằng năm"},                     # wrong
+             {"text": "Em tự thấy mình nhầm và sửa lại x.", "seg": 6, "quote": "em nhầm"}]
+
+
+def _strengths(chains):
+    async def llm(client, **kw):
+        return {"summary": "Ôn.", "strengths": STRENGTHS}
+    return asyncio.run(minutes.write(llm, "m", TURNS, [], [], [], "[]", chains))
+
+
+def test_a_strength_is_only_what_em_did_right_on_their_own():
+    m, dropped = _strengths(CHAINS)
+    assert m["strengths"] == ["Em tự nêu đúng a² − b².", "Em tự thấy mình nhầm và sửa lại x."]
+    assert [d["reason"] for d in dropped] == ["praise_is_a_question", "confirmation_question", "after_help", "not_right_alone"]
+
+
+def test_without_chains_the_words_alone_still_rule_out_a_question():
+    m, dropped = _strengths(None)
+    assert [d["reason"] for d in dropped] == ["praise_is_a_question", "confirmation_question"]
+    assert len(m["strengths"]) == minutes.MAX_STRENGTHS
+
+
+def test_the_minutes_prompt_never_asks_for_praise_of_a_question():
+    assert "DID RIGHT ON THEIR OWN" in minutes.SYSTEM and "never invent praise" in minutes.SYSTEM
+    assert "dấu trừ đúng không ạ?" in minutes.SYSTEM
+    for gone in ("em hỏi lại về dấu", "asking me about what em does not understand", "Nearly every lesson has one"):
+        assert gone not in minutes.SYSTEM

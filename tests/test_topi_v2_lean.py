@@ -157,3 +157,18 @@ def test_one_run_is_tried_again_once_when_it_fails(monkeypatch):
     assert sorted(f for f, _ in wrote) == ["topi2_minutes", "topi2_write"]
     with pytest.raises(RuntimeError):
         _voted(monkeypatch, [RuntimeError("a"), RuntimeError("b")], n=1)
+
+
+def test_the_minutes_get_the_chains_to_check_each_strength(monkeypatch):
+    seen = {}
+
+    async def write(*args):
+        seen["chains"] = args[-1]
+        return {"summary": "Ôn.", "strengths": []}, []
+
+    async def llm(client, **_):
+        return {}
+    monkeypatch.setattr(v2_lean.minutes, "write", write)
+    a = _analysis([("H8.03", "focus", 1)])
+    out = asyncio.run(v2_lean._finish(a, FAR, "m", llm))
+    assert seen["chains"] is a["chains"] and out["minutes"]["strengths"] == []

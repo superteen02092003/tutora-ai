@@ -1,5 +1,6 @@
 """Topi v2: code checks between the four steps, with a fake model (no network)."""
 import asyncio
+import json
 
 from app.services.topi import v2
 
@@ -126,7 +127,7 @@ def test_s4_tip_must_sit_on_a_candidate_moment_and_text_has_no_ids():
 # --- homework nobody set in the recording: Topi suggests the kinds of exercises (decision 2026-12-16)
 
 def _homework(text, gaps, tasks=(), probs=PROBS):
-    ans = {"topi2_write": {"zalo": {"content": "a", "homework": text, "notes": "b"}}}
+    ans = {"topi2_write": {"zalo": {"content": "a", "homework": text, "notes": ""}}}  # the note has its own tests
     out, dropped = asyncio.run(v2.s4(fake(ans), "m", probs, gaps, {"habits": []}, _chains(), list(tasks), SEGS))
     return out["zalo"]["homework"], out["homework_source"], [d["reason"] for d in dropped]
 
@@ -397,3 +398,64 @@ def test_a_habit_about_the_task_stays_and_a_condition_goes_anywhere():
     assert synth["habits"] == [{"lh": "LH1", "what": "chưa chú ý điều kiện của đề", "refs": ["P1-X2#0"]}]
     assert not any("tập trung" in m["what"] for m in synth["misunderstandings"]) and synth["slips"] == []
     assert {"step": "S3", "label": "misunderstanding", "reason": "names_a_condition"} in dropped
+
+
+# --- decision 2026-12-18: LH6 is "hỏi khi bí"; a question that only confirms is no habit, no praise, no gap
+
+def test_a_confirmation_question_is_no_habit_and_lh6_is_asking_when_stuck():
+    chains = {"P1-X1": {"chain": [
+        {"seg": 1, "actor": "pupil", "move": "question", "quote": "dấu trừ đúng không ạ?", "correct": None},
+        {"seg": 4, "actor": "pupil", "move": "question", "quote": "em không làm tiếp được, bước này làm sao ạ", "correct": None}],
+        "tutor_errors": []}}
+    ans = {"topi2_synth": {"misunderstandings": [], "slips": [], "habits": [
+        {"lh": "LH6", "what": "em hỏi lại dấu trừ cho chắc", "refs": ["P1-X1#0"]},       # only confirms
+        {"lh": "LH3", "what": "em hỏi lại để kiểm tra dấu", "refs": ["P1-X1#0"]},       # no other habit either
+        {"lh": "LH6", "what": "em hỏi khi không làm tiếp được", "refs": ["P1-X1#1", "P1-X1#0"]}]}}
+    synth, dropped = asyncio.run(v2.s3(fake(ans), "m", PROBS[:1], chains))
+    assert synth["habits"] == [{"lh": "LH6", "what": "em hỏi khi không làm tiếp được", "refs": ["P1-X1#1"]}]
+    assert [d["reason"] for d in dropped] == ["a_confirmation_is_no_habit"] * 2
+    assert "hỏi khi bí" in v2.S3_SYSTEM and "dấu trừ đúng không ạ?" in v2.S3_SYSTEM and "not any other habit" in v2.S3_SYSTEM
+
+
+def _alone_chains():
+    return {"P1-X1": {"chain": [
+        {"seg": 1, "actor": "pupil", "move": "attempt", "quote": "am trên ac", "correct": False},
+        {"seg": 2, "actor": "pupil", "move": "attempt", "quote": "à không, am trên ab", "correct": True},   # own mistake fixed
+        {"seg": 3, "actor": "tutor", "move": "hint", "quote": "bài hai cho mn song song bc"},
+        {"seg": 4, "actor": "pupil", "move": "answer", "quote": "mn trên bc", "correct": True},           # right after a hint
+        {"seg": 5, "actor": "pupil", "move": "answer", "quote": "bằng hai phải không ạ", "correct": True},  # a confirmation
+        {"seg": 6, "actor": "pupil", "move": "answer", "quote": "x bằng ba", "correct": True}],             # alone
+        "tutor_errors": []}}
+
+
+def test_done_alone_is_what_the_pupil_got_right_without_help_own_fixes_first():
+    got = v2.done_alone(PROBS, _alone_chains())
+    assert [(x["seg"], x["fixes_own_mistake"], x["topic"]) for x in got] == [(2, True, "tỉ số"), (6, False, "tỉ số")]
+    assert v2.done_alone(PROBS, _chains()) == []  # nothing right: nothing to praise
+    many = {"P1-X1": {"chain": [{"seg": i, "actor": "pupil", "move": "answer", "quote": "x", "correct": True} for i in range(30)]}}
+    assert [x["seg"] for x in v2.done_alone(PROBS, many, most=3)] == [0, 10, 20]  # spread over the lesson
+
+
+def _note(notes, gaps, chains):
+    seen = {}
+
+    async def llm(client, **kw):
+        seen.update(kw)
+        return {"zalo": {"content": "a", "homework": "x", "notes": notes}}
+    out, dropped = asyncio.run(v2.s4(llm, "m", PROBS, gaps, {"habits": []}, chains, [], SEGS))
+    return out["zalo"]["notes"], [d["reason"] for d in dropped if d["label"] == "zalo.notes"], json.loads(seen["prompt"])
+
+
+def test_the_parent_note_never_praises_a_question():
+    notes, reasons, sent = _note("Con chủ động hỏi lại khi chưa chắc về dấu. Con cần luyện thêm phần định lí Ta-lét.",
+                                 [FOCUS], _alone_chains())
+    assert notes == "Con cần luyện thêm phần định lí Ta-lét." and reasons == ["praise_is_a_question"]
+    assert [x["seg"] for x in sent["done_alone"]] == [2, 6]
+    assert "done_alone" in v2.S4_SYSTEM and "never invent it" in v2.S4_SYSTEM
+    assert "asks about what they do not understand" not in v2.S4_SYSTEM
+
+
+def test_with_nothing_done_alone_and_no_topic_the_parent_note_is_empty():
+    assert _note("Con làm bài rất tốt.", [], _chains())[:2] == ("", ["praise_without_a_step_done_alone"])
+    assert _note("Con tự phát hiện và sửa lỗi ghép cạnh.", [], _alone_chains())[:2] == ("Con tự phát hiện và sửa lỗi ghép cạnh.", [])
+    assert _note("Con cần luyện thêm phần định lí Ta-lét.", [FOCUS], _chains())[:2] == ("Con cần luyện thêm phần định lí Ta-lét.", [])
