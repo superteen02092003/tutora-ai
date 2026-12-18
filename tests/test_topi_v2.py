@@ -386,3 +386,14 @@ def test_derive_help_drops_a_pupil_error_logged_twice_at_one_segment():
     assert len(chains["X1"]["chain"]) == 3
     assert chains["X1"]["chain"][0]["help"] == "hint"
     assert any(c["step"] == "dedup" for c in changed)
+
+
+def test_a_habit_about_the_task_stays_and_a_condition_goes_anywhere():
+    ans = {"topi2_synth": {
+        "misunderstandings": [{"what": "em mất tập trung nên ghép sai cạnh", "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"]}],
+        "habits": [{"lh": "LH1", "what": "chưa chú ý điều kiện của đề", "refs": ["P1-X2#0"], "why": "x"}],
+        "slips": [{"ref": "P1-X1#0", "what": "hay quên đổi dấu"}]}}
+    synth, dropped = asyncio.run(v2.s3(fake(ans), "m", PROBS, _chains()))
+    assert synth["habits"] == [{"lh": "LH1", "what": "chưa chú ý điều kiện của đề", "refs": ["P1-X2#0"]}]
+    assert not any("tập trung" in m["what"] for m in synth["misunderstandings"]) and synth["slips"] == []
+    assert {"step": "S3", "label": "misunderstanding", "reason": "names_a_condition"} in dropped

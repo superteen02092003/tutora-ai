@@ -26,6 +26,7 @@ Output ONE JSON object, no markdown:
 
 Rules:
 - Call the tutor "bạn" and the pupil "em". Never "gia sư", "học sinh", "con", "bé", "thầy", "cô".
+- Never write about the pupil's attention, memory, mood, ability or any condition ("mất tập trung", "hay quên", "lười"), even when the tutor said it: write what em did instead.
 - Only what was said. Name a topic, number or exercise only if it is in the transcript or the problem list. Misheard or unclear words: leave the point out.
 - sections: 2-6 parts in time order, each with 1-4 short details: what you two worked on, what em did, where em got stuck.
 - strengths: 1-2 things em did WELL on their own, each resting on one pupil (HS) turn: "seg" is that turn, "quote" its exact words. The tutor knows what em has drilled, so tell them what they would want to notice, in this order:

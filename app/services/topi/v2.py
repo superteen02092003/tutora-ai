@@ -289,8 +289,8 @@ def verify_statuses(problems: list[dict], chains: dict) -> list:
 # is never inferred, named or stored. A habit without one of these ids, or naming such a state, is dropped by code.
 HABIT_IDS = ("LH1", "LH2", "LH3", "LH4", "LH5", "LH6")
 BANNED_HABIT_WORDS = re.compile(
-    r"tập trung|chú ý|trí nhớ|hay quên|tâm trạng|cảm xúc|tăng động|lo âu|lo lắng|trầm cảm|tự kỷ|rối loạn|"
-    r"thông minh|chậm hiểu|lười|\bdốt\b|\badhd\b|attention|memory|mood", re.I)
+    r"\b(?:mất tập trung|thiếu tập trung|kém tập trung|không tập trung|trí nhớ|hay quên|tâm trạng|tăng động|lo âu|"
+    r"trầm cảm|tự kỷ|rối loạn|thông minh|chậm hiểu|lười|dốt|adhd|attention|memory|mood)\b", re.I)
 S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
 
 Output ONE JSON object, no markdown:
@@ -307,7 +307,7 @@ Rules:
 4. progress_later: the pupil later does the same thing right on their own (give its ref).
 5. Do not use a tutor's own error as the pupil's; tutor errors are listed apart.
 6. Only refs from the input.
-7. A habit is one of these six, by its id: LH1 đọc kỹ đề, LH2 nghĩ cách làm trước, LH3 tự kiểm tra lại, LH4 nói ra cách làm, LH5 không ngại bài khó, LH6 hỏi khi bí. No other habit. Nothing about attention, memory, mood, ability or any condition."""
+7. A habit is one of these six, by its id: LH1 đọc kỹ đề, LH2 nghĩ trước khi trả lời, LH3 tự kiểm tra lại, LH4 trình bày, nói ra cách làm, LH5 không ngại bài khó, LH6 hỏi khi bí. No other habit. Nothing about attention, memory, mood, ability or any condition."""
 
 
 def _s3_input(problems: list[dict], chains: dict, compact: bool = False) -> str:
@@ -402,9 +402,19 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict, compact: 
             kept.append({"what": first.get("what_wrong") or first.get("corrects") or "", "why": "counted by code (M3)", "procedure": "",
                          "skill_node": sk, "refs": refs, "problems": sorted({moves[r][0] for r in refs}),
                          "progress_later": False, "progress_ref": "", "source": "code"})
-    habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])
-              and h.get("lh") in HABIT_IDS and not BANNED_HABIT_WORDS.search(h.get("what") or "")]
-    slips = [s for s in out.get("slips") or [] if s.get("ref") in moves]
+    habits = []
+    for h in out.get("habits") or []:
+        h = {"lh": h.get("lh"), "what": str(h.get("what") or ""), "refs": [r for r in h.get("refs") or [] if r in moves]}
+        if h["lh"] in HABIT_IDS and h["refs"] and not BANNED_HABIT_WORDS.search(h["what"]):
+            habits.append(h)
+        else:
+            dropped.append({"step": "S3", "label": "habit", "reason": "not_an_lh_habit_or_names_a_condition"})
+    # the same ban on what is stored of the maths: a misunderstanding or slip that names a condition goes
+    for m in list(kept):
+        if BANNED_HABIT_WORDS.search(" ".join(str(m.get(k) or "") for k in ("what", "why", "procedure"))):
+            kept.remove(m)
+            dropped.append({"step": "S3", "label": "misunderstanding", "reason": "names_a_condition"})
+    slips = [s for s in out.get("slips") or [] if s.get("ref") in moves and not BANNED_HABIT_WORDS.search(str(s.get("what") or ""))]
     return {"misunderstandings": kept, "habits": habits, "slips": slips}, dropped
 
 
