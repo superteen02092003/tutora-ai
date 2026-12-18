@@ -701,6 +701,9 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
     z = out.get("zalo") or {}
     zalo = {k: shorten(clean(" ".join(str(z.get(k) or "").split()))) for k in ("content", "homework", "notes")}
     source = "heard" if homework else None
+    if homework and re.match(r"(?:các )?dạng\b", zalo["homework"]):
+        # set without saying which exercises: the model gave only the kinds, the lead-in says the tutor set homework
+        zalo["homework"] = shorten("Gia sư đã giao bài về nhà; nên ưu tiên " + zalo["homework"])
     if not homework:
         zalo["homework"] = suggest_homework(zalo["homework"], shown, [p for p in problems if p.get("phase") != "off_topic"], dropped)
         source = "suggested" if zalo["homework"] else None

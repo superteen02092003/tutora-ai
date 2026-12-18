@@ -125,6 +125,11 @@ def test_homework_heard_in_the_lesson_is_kept_as_it_is():
     assert _homework(text, [FOCUS], [{"task": "bài 4, 5 trang 80", "due": "thứ sáu"}]) == (text, "heard", [])
 
 
+def test_homework_set_without_saying_which_keeps_the_lead_in():
+    got = _homework("dạng tính diện tích tam giác", [FOCUS], [{"task": "Làm bài tập (không nêu cụ thể)", "due": ""}])
+    assert got == ("Gia sư đã giao bài về nhà; nên ưu tiên dạng tính diện tích tam giác", "heard", [])
+
+
 def test_no_homework_heard_gives_a_suggestion_marked_as_one():
     got = _homework("Dạng chứng minh đường trung bình của tam giác, nhớ nêu đủ hai trung điểm", [FOCUS])
     assert got == ("Gợi ý luyện thêm: dạng chứng minh đường trung bình của tam giác, nhớ nêu đủ hai trung điểm", "suggested", [])
