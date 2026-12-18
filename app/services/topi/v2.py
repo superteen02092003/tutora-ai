@@ -285,11 +285,17 @@ def verify_statuses(problems: list[dict], chains: dict) -> list:
 
 
 # ---------------------------------------------------------------- S3 synthesis
+# Decision 2026-12-08 (items 4-5): habits are LH1-LH6 only; attention, memory, mood, ability or any condition
+# is never inferred, named or stored. A habit without one of these ids, or naming such a state, is dropped by code.
+HABIT_IDS = ("LH1", "LH2", "LH3", "LH4", "LH5", "LH6")
+BANNED_HABIT_WORDS = re.compile(
+    r"tập trung|chú ý|trí nhớ|hay quên|tâm trạng|cảm xúc|tăng động|lo âu|lo lắng|trầm cảm|tự kỷ|rối loạn|"
+    r"thông minh|chậm hiểu|lười|\bdốt\b|\badhd\b|attention|memory|mood", re.I)
 S3_SYSTEM = """You get the moves of every problem of one 1:1 maths lesson (already checked against the transcript; no transcript). Each pupil move has a ref "problem#k". Find what the pupil misunderstands, the way a senior tutor reviewing the lesson would.
 
 Output ONE JSON object, no markdown:
 {"misunderstandings": [{"what": "what the pupil does wrong, plain Vietnamese", "procedure": "the wrong procedure or idea that produces these errors, in one line", "skill_node": "node id", "refs": ["problem#k", ...], "progress_later": true|false, "progress_ref": "problem#k or \"\"", "why": "one line: why this is a real gap, or why it is still being learnt or uncertain"}],
- "habits": [{"what": "a learning habit, not maths (focus, presentation, asking why)", "refs": [...]}],
+ "habits": [{"lh": "LH1".."LH6", "what": "what the pupil did, plain Vietnamese", "refs": [...]}],
  "slips": [{"what", "ref"}]}
 
 Rules:
@@ -300,7 +306,8 @@ Rules:
 3. A problem in phase "teach" whose skill is learnt "today" is the pupil meeting it now: only errors in later problems count.
 4. progress_later: the pupil later does the same thing right on their own (give its ref).
 5. Do not use a tutor's own error as the pupil's; tutor errors are listed apart.
-6. Only refs from the input."""
+6. Only refs from the input.
+7. A habit is one of these six, by its id: LH1 đọc kỹ đề, LH2 nghĩ cách làm trước, LH3 tự kiểm tra lại, LH4 nói ra cách làm, LH5 không ngại bài khó, LH6 hỏi khi bí. No other habit. Nothing about attention, memory, mood, ability or any condition."""
 
 
 def _s3_input(problems: list[dict], chains: dict, compact: bool = False) -> str:
@@ -395,7 +402,8 @@ async def s3(llm: LLM, model: str, problems: list[dict], chains: dict, compact: 
             kept.append({"what": first.get("what_wrong") or first.get("corrects") or "", "why": "counted by code (M3)", "procedure": "",
                          "skill_node": sk, "refs": refs, "problems": sorted({moves[r][0] for r in refs}),
                          "progress_later": False, "progress_ref": "", "source": "code"})
-    habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])]
+    habits = [h for h in out.get("habits") or [] if any(r in moves for r in h.get("refs") or [])
+              and h.get("lh") in HABIT_IDS and not BANNED_HABIT_WORDS.search(h.get("what") or "")]
     slips = [s for s in out.get("slips") or [] if s.get("ref") in moves]
     return {"misunderstandings": kept, "habits": habits, "slips": slips}, dropped
 
@@ -595,6 +603,7 @@ Rules:
 - HOMEWORK (zalo.homework). When "homework" lists tasks the tutor set: only those tasks, with a deadline only if one is given (say nothing about a missing deadline); if no task says WHICH exercises (only "làm bài tập"), write "Gia sư đã giao bài về nhà; nên ưu tiên " and then the kinds, chosen as for an empty list. When "homework" is empty: the recording holds no homework, so suggest WHICH KINDS of exercises to practise at home; the tutor keeps or changes them. 1 or 2 kinds, 60–150 characters: the first for "focus", the second for "other_gaps" (else for "to_check", else the kind of exercise done most in this lesson, from "topics"). Name a kind as the school book does ("dạng bài tìm x trong phân thức", "dạng chứng minh đường trung bình của tam giác") and add in plain words what the child should watch for, from its "mistake" ("nhớ nêu đủ hai trung điểm"). What you tell the child to do must be correct maths on its own: state the right rule or step, never the wrong one turned round (the pupil wrote the product of two powers with one exponent: "nhớ cộng các số mũ", not "nhớ giữ số mũ"); not sure of the right step: name the kind only. Start with "dạng" or "các dạng", small letter. A focus with "skill_unsure": no kind for it, use the topics of the lesson. Never say that the tutor set it, never a ready-made exercise, a number of exercises, an exercise number, a page, a book, a file, a day or a deadline: nobody said one. No numbers, letters or formulas.
 - tips: each "seg" MUST be one of the candidate moments given, and the text must be about exactly that moment. did_well names ONE teaching skill from TEACHING SKILLS below in "skill" (its code): the one whose sign you can see in that moment's move and quote, never a skill the moment does not show. did_well.text: what the tutor did at that moment, naming the maths involved (1 sentence), then "Tốt vì " + why it helped THIS pupil with THIS step (1 sentence): apply the skill's reason to the maths of the moment, never copy the reason's wording. Choose the moment whose "pupil_next" best shows the pupil doing or saying something of their own, and say what the pupil then did. Nearly every lesson has one; leave did_well.text empty only if no candidate shows any skill. try_next and talk_more are for the NEXT lesson and are never about a mistake of the tutor's: do not mention, hint at or correct anything the tutor said wrong. Each is mainly ONE open question the tutor can put to the pupil, written as: a short reason to ask it, then, once and as its own sentence, 'Hỏi em: “…”'. The two must help with two DIFFERENT things, at two different moments. try_next.text works on "focus" (or, without one, the first of "other_gaps"), at one of its "tutor_segs": a question that makes the pupil find or explain the step they get wrong, without giving the answer, then "Câu này giúp " + what it changes in the gap; "skill" "". When "focus" has "skill_unsure" (two possible causes), the question must tell the two apart: after the pupil's answer the tutor knows which one it is; then "Câu này cho bạn biết em vướng ở " + the two causes in plain words. talk_more.text works on the NEXT gap, the first of "other_gaps" that try_next did not take, at one of its "tutor_segs"; the question is asked in the way of one teaching skill this lesson showed little of, another than did_well's (its code in "skill"), and then what the pupil gains. Only when there is no second gap: a question that grows that teaching skill on another topic of the lesson than try_next's.
 - Never write a segment number ("đoạn 14"): the app shows the time itself.
+- Never say anything about the child's attention, memory, mood, ability or any condition (no "mất tập trung", "hay quên", "thông minh").
 - In tips write formulas with real superscripts and signs: a² − b², (a − b)³. No "^", no "*".
 TEACHING SKILLS (code · Vietnamese name · sign in the lesson · reason; teaching-skill-map.md, 2026-12-13):
 B1 · Để em thử trước · tutor gives a task and waits or only prompts before any hint · em tự xây bước giải nên nhớ lâu, vật lộn một chút là một phần của việc học

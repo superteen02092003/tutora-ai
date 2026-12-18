@@ -87,6 +87,21 @@ def test_s3_keeps_only_wrong_pupil_refs_and_rank_makes_a_two_problem_gap_the_foc
     assert [m["t"] for m in gaps[0]["moments"]] == ["0:00:05", "0:00:18"]
 
 
+def test_s3_keeps_only_lh1_to_lh6_habits_and_never_a_condition():
+    """S6-7, decision 2026-12-08 items 4-5: habits are LH1-LH6; attention, memory, mood, ability or a condition is never kept."""
+    ans = {"topi2_synth": {"misunderstandings": [], "slips": [], "habits": [
+        {"lh": "LH6", "what": "Học sinh Mít hỏi lại khi bí", "refs": ["P1-X1#0"]},
+        {"what": "hay hỏi vì sao", "refs": ["P1-X1#0"]},                                  # no LH id
+        {"lh": "LH9", "what": "làm bài về nhà", "refs": ["P1-X1#0"]},                       # not LH1-LH6
+        {"lh": "LH4", "what": "hay mất tập trung, có vẻ tăng động", "refs": ["P1-X2#0"]},   # a condition
+        {"lh": "LH3", "what": "hay quên công thức", "refs": ["P1-X2#0"]}]}}                 # memory
+    synth, _ = asyncio.run(v2.s3(fake(ans), "m", PROBS, _chains()))
+    assert [h["lh"] for h in synth["habits"]] == ["LH6"]
+    for prompt in (v2.S3_SYSTEM, v2.S4_SYSTEM):
+        assert "attention, memory, mood, ability or any condition" in prompt
+    assert "focus, presentation" not in v2.S3_SYSTEM and "LH6" in v2.S3_SYSTEM
+
+
 def test_s3_ignores_errors_while_a_skill_is_taught_today():
     probs = [dict(PROBS[0], phase="teach", learnt="today"), PROBS[1]]
     ans = {"topi2_synth": {"misunderstandings": [{"what": "x", "skill_node": "H8.03", "refs": ["P1-X1#0", "P1-X2#0"]}]}}
