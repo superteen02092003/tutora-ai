@@ -160,7 +160,7 @@ def test_a_confirmation_question_is_read_from_the_end_of_a_sentence():
                  "Em ra x bằng 2. Đúng không cô?", "em làm đúng chưa ạ", "bằng hai hả"):
         assert checker.is_confirmation(said), said
     for said in ("bằng a trừ b nhân a cộng b", "a trừ a thì được không", "x phải không âm", "vế phải bằng không",
-                 "à em hiểu rồi, x bằng 2", "em làm xong rồi ạ", "đúng rồi ạ", "", None):
+                 "sao lại đổi dấu hả cô", "à em hiểu rồi, x bằng 2", "em làm xong rồi ạ", "đúng rồi ạ", "", None):
         assert not checker.is_confirmation(said), said
 
 
@@ -169,6 +169,28 @@ def test_praise_of_asking_is_found_and_praise_of_a_step_is_not():
         assert checker.praises_a_question(text), text
     for text in ("Em giải câu hỏi b đúng.", "Em tự sửa dấu trừ.", "Con trả lời đúng câu hỏi của gia sư."):
         assert not checker.praises_a_question(text), text
+
+
+def test_only_a_question_that_names_the_stuck_step_is_worth_praise():
+    """Decision 2026-12-19."""
+    def asks(said, **m):
+        return checker.asks_at_a_step({"actor": "pupil", "move": "question", "quote": said, **m})
+    for said in ("sao chỗ này lại đổi dấu ạ?", "em không hiểu bước quy đồng mẫu", "Sao lại đổi dấu hả cô?",
+                 "làm thế nào để tìm mẫu chung ạ", "em bí chỗ phân tích thành nhân tử"):
+        assert asks(said), said
+    for said in ("em không hiểu", "bài này làm sao ạ?", "chỗ này là sao ạ", "bước này làm thế nào ạ", "kết quả câu này bằng mấy ạ?",
+                 "đáp án bài đổi dấu là gì ạ", "cô giải giúp em bài phân thức với, em không biết làm", "dấu trừ đúng không ạ?",
+                 "sao đổi dấu ạ, đổi dấu phải không ạ?", "", None):
+        assert not asks(said), said
+    assert not asks("sao chỗ này lại đổi dấu ạ?", unclear=True) and not asks("sao chỗ này lại đổi dấu ạ?", actor="tutor")
+    assert not asks("sao chỗ này lại đổi dấu ạ?", move="answer")
+
+
+def test_praise_of_a_question_says_what_it_was_about():
+    for text in ("Em hỏi đúng chỗ bí: vì sao phải đổi dấu.", "Con biết hỏi đúng chỗ chưa hiểu về quy tắc đổi dấu."):
+        assert checker.praises_a_named_question(text), text
+    for text in ("Con chủ động hỏi khi chưa hiểu bài.", "Em hỏi lại dấu trừ cho chắc.", "Em tự sửa dấu trừ."):
+        assert not checker.praises_a_named_question(text), text
 
 
 def test_not_on_own_says_why():

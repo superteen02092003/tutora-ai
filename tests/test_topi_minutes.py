@@ -127,3 +127,20 @@ def test_the_minutes_prompt_never_asks_for_praise_of_a_question():
     assert "dấu trừ đúng không ạ?" in minutes.SYSTEM
     for gone in ("em hỏi lại về dấu", "asking me about what em does not understand", "Nearly every lesson has one"):
         assert gone not in minutes.SYSTEM
+
+
+def test_a_question_that_names_the_stuck_step_is_a_strength():
+    """Decision 2026-12-19."""
+    def run(said, text="Em hỏi đúng chỗ bí: vì sao phải đổi dấu."):
+        turns = [{"start": 0, "speaker": "student", "text": said}]
+        chains = {"P1": {"chain": [{"seg": 0, "actor": "pupil", "move": "question", "correct": None, "quote": said}]}}
+
+        async def llm(client, **kw):
+            return {"summary": "Ôn.", "strengths": [{"text": text, "seg": 0, "quote": said}]}
+        m, dropped = asyncio.run(minutes.write(llm, "m", turns, [], [], [], "[]", chains))
+        return m["strengths"], [d["reason"] for d in dropped]
+    assert run("sao chỗ này lại đổi dấu ạ?") == (["Em hỏi đúng chỗ bí: vì sao phải đổi dấu."], [])
+    for said in ("em không hiểu", "bằng mấy ạ?", "dấu trừ đúng không ạ?"):
+        assert run(said) == ([], ["praise_is_a_question"]), said
+    assert run("sao chỗ này lại đổi dấu ạ?", "Em chủ động hỏi bài.") == ([], ["praise_is_a_question"])
+    assert "hỏi đúng chỗ bí" in minutes.SYSTEM

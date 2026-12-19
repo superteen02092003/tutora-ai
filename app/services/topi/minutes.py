@@ -5,8 +5,9 @@ contradict each other. On 2026-12-13 Gemini's minutes said a pupil "áp dụng t
 first gap was about, and named a topic (square roots) no one had said.
 
 Every strength, tutor comment and decision cites the turn it rests on; code drops one whose quote is not in that turn.
-A strength names only what the pupil did right on their own (decision 2026-12-18): code also drops one that praises a
-question, rests on a confirmation question, or on a move the chains found wrong, unclear or right after the tutor's help.
+A strength names only what the pupil did right on their own (decision 2026-12-18) or a question that names the step they
+are stuck on (2026-12-19): code also drops one that praises any other question, or rests on a move the chains found
+wrong, unclear or right after the tutor's help.
 Keys are the backend's TutorSessionMinutes (camelCase), so the backend stores the block as it is.
 """
 import json
@@ -14,7 +15,7 @@ import re
 import unicodedata
 from typing import Any, Callable, Optional
 
-from .checker import is_confirmation, not_on_own, praises_a_question
+from .checker import asks_at_a_step, is_confirmation, not_on_own, praises_a_named_question, praises_a_question
 
 MAX_SECTIONS, MAX_DETAILS, MAX_STRENGTHS, MAX_COMMENTS, MAX_DECISIONS, MAX_KEY_POINTS = 8, 6, 2, 5, 6, 6
 
@@ -33,11 +34,12 @@ Rules:
 - Never write about the pupil's attention, memory, mood, ability or any condition ("mất tập trung", "hay quên", "lười"), even when the tutor said it: write what em did instead.
 - Only what was said. Name a topic, number or exercise only if it is in the transcript or the problem list. Misheard or unclear words: leave the point out.
 - sections: 2-6 parts in time order, each with 1-4 short details: what you two worked on, what em did, where em got stuck.
-- strengths (the app's "Em đang làm tốt"): 0-2 things em DID RIGHT ON THEIR OWN in this lesson, of these two kinds only:
+- strengths (the app's "Em đang làm tốt"): 0-2 things em DID RIGHT ON THEIR OWN in this lesson, of these three kinds only:
   1. a step or a problem em solved right without help, best one that was new or hard today;
-  2. an own mistake em found and fixed (em noticed it, not you).
-  Each rests on the pupil (HS) turn where em does it right (the step, or the fix): "seg" is that turn, "quote" its exact words.
-  NOT a strength: a question em asks. Asking when stuck is a habit, not a strength; a question that only checks what em can already do ("phải không ạ?", "dấu trừ đúng không ạ?") is neither a strength nor a gap: leave it out. Not a strength either: recalling or applying a formula em has practised many times, a step right after your reminder, hint or explanation, a small sum, a read-out result (the tutor of a lesson, 2026-12-13: such points are "not needed, I had em do it again and again and reminded em").
+  2. an own mistake em found and fixed (em noticed it, not you);
+  3. em was stuck and asked about the exact step ("sao chỗ này lại đổi dấu ạ?"): write "Em hỏi đúng chỗ bí: …" and name that step.
+  Each rests on the pupil (HS) turn where em does it (the step, the fix, or the question): "seg" is that turn, "quote" its exact words.
+  NOT a strength: any other question. A vague one ("em không hiểu", "bài này làm sao ạ?") and one that wants the answer ("bằng mấy ạ?") earn no praise; a question that only checks what em can already do ("phải không ạ?", "dấu trừ đúng không ạ?") is neither a strength nor a gap: leave it out. Not a strength either: recalling or applying a formula em has practised many times, a step right after your reminder, hint or explanation, a small sum, a read-out result (the tutor of a lesson, 2026-12-13: such points are "not needed, I had em do it again and again and reminded em").
   Say what em did at that moment, not a trait, and never say em is good at a skill listed in "gaps". If nothing qualifies, []: never invent praise.
 - tutorComments: 0-5 reminders or advice you (GS) gave em about how to work ("kiểm tra lại dấu"), each with the GS turn it rests on. Not explanations of the maths.
 - decisions: 0-6 things the two of you settled: homework, the next lesson's time or content, a test date. Each with its turn. The homework given belongs here. [] if none.
@@ -89,7 +91,8 @@ def _cited(items: Any, segments: list[dict], speaker: Optional[str], most: int, 
 
 def done_alone_check(segments: list[dict], chains: Optional[dict]) -> Callable[[int, str], Optional[str]]:
     """Decision 2026-12-18: why a strength resting on turn i is not something em did right on their own, or None.
-    Without chains only the words are checked."""
+    2026-12-19: a question that names the stuck step may be praised, for what it asked about. Without chains only the
+    words are checked, and no question is praised."""
     at: dict = {}
     for c in (chains or {}).values():
         ch = c.get("chain") or []
@@ -98,6 +101,8 @@ def done_alone_check(segments: list[dict], chains: Optional[dict]) -> Callable[[
                 at.setdefault(m.get("seg"), []).append((ch, k))
 
     def check(i: int, text: str) -> Optional[str]:
+        if any(asks_at_a_step(ch[k]) for ch, k in at.get(i, [])) and praises_a_named_question(text):
+            return None
         if praises_a_question(text):
             return "praise_is_a_question"
         if is_confirmation(segments[i].get("text")):

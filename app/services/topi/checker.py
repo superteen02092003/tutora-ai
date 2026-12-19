@@ -135,10 +135,21 @@ def operation_mismatch(wrong: str, node_name: str) -> bool:
 
 # Decision 2026-12-18 (product owner): what Topi says the pupil does well ("Em đang làm tốt", the parent note) names
 # only what they did right ON THEIR OWN: a step or a problem solved right without help, or an own mistake found and
-# fixed. A question is never that. One that only checks what the pupil can already do ("phải không ạ?", "dấu trừ đúng
-# không ạ?") is no habit either (LH6 is "hỏi khi bí": stuck and asking for help), and no gap.
+# fixed. One more since 2026-12-19: a question that names the step they are stuck on ("sao chỗ này lại đổi dấu ạ?").
+# Any other question is not: a vague one ("em không hiểu"), one that wants the answer ("bằng mấy ạ?"), and one that only
+# checks what the pupil can already do ("phải không ạ?"), which is no habit either (LH6 is "hỏi khi bí") and no gap.
 _TAIL = r"(?:\s+(?:ạ|à|ha|hả|nhỉ|cô|thầy|anh|chị|bạn|ơi))*$"
-_CONFIRM = re.compile(r"(?:\b(?:phải|đúng)\s+(?:không|hông|ko|chưa)|\bcó phải\b.*\b(?:không|hông|ko)|\b(?:à|hả|hở|nhỉ))" + _TAIL)
+_CONFIRM = re.compile(r"(?:\b(?:phải|đúng)\s+(?:không|hông|ko|chưa)|\bcó phải\b.*\b(?:không|hông|ko))" + _TAIL)
+_ECHO = re.compile(r"\b(?:à|hả|hở|nhỉ)" + _TAIL)
+_ASK_WORD = re.compile(r"\b(?:sao|gì|nào|đâu)\b")
+_STUCK = re.compile(r"\b(?:không|chưa|ko|hông|chẳng) (?:hiểu|biết|rõ)\b|\bbí\b")
+_WANTS_ANSWER = re.compile(r"\b(?:đáp án|đáp số|kết quả|mấy|bao nhiêu|bằng gì|ra gì|là gì)\b|\b(?:làm|giải|tính|viết|chỉ) (?:giúp|hộ|giùm|dùm)\b")
+_CHECKS_ONLY = re.compile(r"\b(?:xác nhận|cho chắc|chưa chắc|kiểm tra lại)\b")
+# Words that name no step: what is left of a sentence without them says what the question is about.
+_EMPTY_WORDS = frozenset("""em con cô thầy anh chị bạn gia sư mình ạ à ơi ha hả hở nhỉ vậy thế ừ dạ rồi nha nhé với đi được là thì mà ở về
+của có không chưa ko hông chẳng hiểu biết rõ bí sao tại vì gì nào đâu như hỏi lại khi lúc còn cũng rất đã đang tự chủ động mạnh dạn hay
+cái này kia đó đây chỗ bước phần bài câu toán làm tiếp giúp nữa ngay để phải nói giải lắm hơi vẫn thấy khó thắc mắc những các một cách
+a b c d đ ý""".split())
 _ASKS = re.compile(r"\b(?:em|con) (?:(?:đã|tự|chủ động|biết|mạnh dạn|hay|còn|lại|có|cũng|rất) )*(?:hỏi|xác nhận|thắc mắc)\b")
 HELP_MOVES = {"hint", "correction", "gives_answer", "explains"}
 
@@ -146,12 +157,31 @@ HELP_MOVES = {"hint", "correction", "gives_answer", "explains"}
 def is_confirmation(text: str) -> bool:
     """A turn with a sentence that ends as a question checking what is already said: "… phải không ạ", "… đúng không
     cô", "có phải … không", "… à", "… hả". "Không" alone is also the number zero ("trừ đi thì được không"), so it
-    counts only after "phải" or "đúng"."""
-    return any(_CONFIRM.search(normalise(s)) for s in re.split(r"[.?!…]+", text or ""))
+    counts only after "phải" or "đúng". "Sao lại đổi dấu hả cô" asks why: no confirmation."""
+    parts = [normalise(s) for s in re.split(r"[.?!…]+", text or "")]
+    return any(_CONFIRM.search(s) or (_ECHO.search(s) and not _ASK_WORD.search(s)) for s in parts)
+
+
+def names_a_step(text: str) -> bool:
+    """The words say WHAT the question is about ("đổi dấu", "mẫu chung"), not only that there is one."""
+    return len([w for w in normalise(text).split() if w not in _EMPTY_WORDS]) >= 2
+
+
+def asks_at_a_step(move: dict[str, Any]) -> bool:
+    """Decision 2026-12-19: a pupil's question that names the step they are stuck on, the one kind worth praise."""
+    said = normalise(move.get("quote"))
+    return (move.get("actor") == "pupil" and move.get("move") == "question" and not move.get("unclear")
+            and bool(_ASK_WORD.search(said) or _STUCK.search(said)) and not is_confirmation(move.get("quote"))
+            and not _WANTS_ANSWER.search(said) and names_a_step(said))
+
+
+def praises_a_named_question(text: str) -> bool:
+    """Praise of asking that says what was asked about; "hỏi lại cho chắc" praises a confirmation."""
+    return praises_a_question(text) and names_a_step(text) and not _CHECKS_ONLY.search(normalise(text))
 
 
 def praises_a_question(text: str) -> bool:
-    """Praise about em/con asking ("em hỏi lại về dấu", "con chủ động hỏi khi chưa hiểu"): never something done well."""
+    """Praise about em/con asking ("em hỏi lại về dấu", "con chủ động hỏi khi chưa hiểu")."""
     return bool(_ASKS.search(normalise(text)))
 
 

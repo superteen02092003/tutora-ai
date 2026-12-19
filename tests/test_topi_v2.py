@@ -455,6 +455,19 @@ def test_the_parent_note_never_praises_a_question():
     assert "asks about what they do not understand" not in v2.S4_SYSTEM
 
 
+def test_the_parent_note_praises_a_question_that_names_the_stuck_step():
+    """Decision 2026-12-19."""
+    def chains(said):
+        return {"P1-X1": {"chain": [{"seg": 1, "actor": "pupil", "move": "question", "quote": said, "correct": None}], "tutor_errors": []}}
+    good = "Con biết hỏi đúng chỗ chưa hiểu về quy tắc đổi dấu."
+    notes, reasons, sent = _note(good, [], chains("sao chỗ này lại đổi dấu ạ?"))
+    assert (notes, reasons) == (good, []) and sent["asked_at_a_step"] == [{"topic": "tỉ số", "seg": 1, "quote": "sao chỗ này lại đổi dấu ạ?"}]
+    assert _note("Con chủ động hỏi khi chưa hiểu bài.", [], chains("sao chỗ này lại đổi dấu ạ?"))[0] == v2.NO_NOTE  # says nothing
+    for said in ("em không hiểu", "bằng mấy ạ?", "dấu trừ đúng không ạ?"):
+        notes, reasons, sent = _note(good, [], chains(said))
+        assert (notes, reasons, sent["asked_at_a_step"]) == (v2.NO_NOTE, ["praise_is_a_question"], []), said
+
+
 def test_with_nothing_done_alone_and_no_topic_the_parent_note_praises_nothing():
     assert _note("Con làm bài rất tốt.", [], _chains())[:2] == (v2.NO_NOTE, ["praise_without_a_step_done_alone"])
     # a blank note would make the live backend drop the whole report
