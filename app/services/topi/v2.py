@@ -674,6 +674,7 @@ def suggest_homework(text: str, gaps: list[dict], problems: list[dict], dropped:
 
 
 MAX_DONE_ALONE = 8
+NO_NOTE = "Không có nhận xét thêm."  # the live app's own wording for a note with nothing to say
 
 
 def done_alone(problems: list[dict], chains: dict, most: int = MAX_DONE_ALONE) -> list[dict]:
@@ -762,6 +763,8 @@ async def s4(llm: LLM, model: str, problems: list[dict], gaps: list[dict], synth
         # nothing done alone and no topic to practise: the note could only be praise nobody earned
         dropped.append({"step": "S4", "label": "zalo.notes", "reason": "praise_without_a_step_done_alone"})
         zalo["notes"] = ""
+    # Never empty: the live backend (TopiReportDraft.From) throws the WHOLE report away when the note is blank.
+    zalo["notes"] = zalo["notes"] or NO_NOTE
     source = "heard" if homework else None
     if homework and re.match(r"(?:các )?dạng\b", zalo["homework"]):
         # set without saying which exercises: the model gave only the kinds, the lead-in says the tutor set homework

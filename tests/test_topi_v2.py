@@ -455,7 +455,10 @@ def test_the_parent_note_never_praises_a_question():
     assert "asks about what they do not understand" not in v2.S4_SYSTEM
 
 
-def test_with_nothing_done_alone_and_no_topic_the_parent_note_is_empty():
-    assert _note("Con làm bài rất tốt.", [], _chains())[:2] == ("", ["praise_without_a_step_done_alone"])
+def test_with_nothing_done_alone_and_no_topic_the_parent_note_praises_nothing():
+    assert _note("Con làm bài rất tốt.", [], _chains())[:2] == (v2.NO_NOTE, ["praise_without_a_step_done_alone"])
+    # a blank note would make the live backend drop the whole report
+    assert _note("", [], _chains())[:2] == (v2.NO_NOTE, [])
+    assert _note("Con chủ động hỏi lại khi chưa chắc về dấu.", [FOCUS], _alone_chains())[0] == v2.NO_NOTE
     assert _note("Con tự phát hiện và sửa lỗi ghép cạnh.", [], _alone_chains())[:2] == ("Con tự phát hiện và sửa lỗi ghép cạnh.", [])
     assert _note("Con cần luyện thêm phần định lí Ta-lét.", [FOCUS], _chains())[:2] == ("Con cần luyện thêm phần định lí Ta-lét.", [])
